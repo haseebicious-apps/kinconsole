@@ -1,0 +1,105 @@
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: kinconsole-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      KINCONSOLE_DOMAIN: ${KINCONSOLE_DOMAIN}
+      TURN_DOMAIN: ${TURN_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - kinconsole_net
+    depends_on:
+      - kinconsole-broker
+
+  kinconsole-broker:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    image: kinconsole-broker:local
+    container_name: kinconsole-broker
+    restart: unless-stopped
+    environment:
+      KINCONSOLE_LISTEN: ":8080"
+      KINCONSOLE_DATA_FILE: "/data/state.json"
+      KINCONSOLE_HOUSEHOLD_ID: ${KINCONSOLE_HOUSEHOLD_ID:-home-default}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH}
+      SESSION_SECRET: ${SESSION_SECRET}
+      ENROLLMENT_SECRET: ${ENROLLMENT_SECRET}
+      TURN_SECRET: ${TURN_SECRET}
+      TURN_DOMAIN: ${TURN_DOMAIN}
+      SECURE_COOKIES: "true"
+    volumes:
+      - ./data:/data
+    networks:
+      - kinconsole_net
+    mem_limit: 96m
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    container_name: kinconsole-coturn
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TURN_SECRET: ${TURN_SECRET}
+      TURN_DOMAIN: ${TURN_DOMAIN}
+      PUBLIC_IP: ${PUBLIC_IP}
+    volumes:
+      - ./coturn/turnserver.conf.template:/etc/coturn/turnserver.conf.template:ro
+      - caddy_data:/caddy-certs:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        CERT="/caddy-certs/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${TURN_DOMAIN}/${TURN_DOMAIN}.crt"
+        KEY="/caddy-certs/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${TURN_DOMAIN}/${TURN_DOMAIN}.key"
+        sed \
+          -e "s|\$${TURN_SECRET}|${TURN_SECRET}|g" \
+          -e "s|\$${TURN_DOMAIN}|${TURN_DOMAIN}|g" \
+          -e "s|\$${PUBLIC_IP}|${PUBLIC_IP}|g" \
+          -e "s|\$${TURN_CERT}|$${CERT}|g" \
+          -e "s|\$${TURN_KEY}|$${KEY}|g" \
+          /etc/coturn/turnserver.conf.template > /tmp/turnserver.conf
+        exec turnserver -c /tmp/turnserver.conf
+
+  # Optional RustDesk relay profile for parents' remote-support sessions:
+  #   docker compose --profile rustdesk up -d
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    container_name: kinconsole-rustdesk-hbbs
+    profiles: ["rustdesk"]
+    restart: unless-stopped
+    command: hbbs -r ${KINCONSOLE_DOMAIN}:21117
+    volumes:
+      - ./rustdesk-data:/root
+    network_mode: host
+    depends_on:
+      - hbbr
+
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    container_name: kinconsole-rustdesk-hbbr
+    profiles: ["rustdesk"]
+    restart: unless-stopped
+    command: hbbr
+    volumes:
+      - ./rustdesk-data:/root
+    network_mode: host
+
+networks:
+  kinconsole_net:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

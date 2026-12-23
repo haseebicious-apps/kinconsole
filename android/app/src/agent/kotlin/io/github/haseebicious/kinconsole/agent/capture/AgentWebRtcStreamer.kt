@@ -1,0 +1,320 @@
+package io.github.haseebicious.kinconsole.agent.capture
+
+import android.content.Context
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Surface
+import android.view.WindowManager
+import io.github.haseebicious.kinconsole.protocol.WebRtcSignalPayload
+import io.github.haseebicious.kinconsole.shared.network.TurnCredentialsDto
+import io.github.haseebicious.kinconsole.shared.webrtc.WebRtcCore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.RtpParameters
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * On-demand Agent WebRTC streamer:
+ *  - Zero background encoding: starts VirtualDisplay + MediaCodec ONLY when an offer arrives.
+ *  - Zero-copy GPU path: passes SurfaceTextureHelper's android.view.Surface across Shizuku AIDL.
+ *  - Dual-Codec Option 1: H.265 preferred, H.264 fallback via RtpTransceiver.setCodecPreferences.
+ *  - Strict 15-second viewer heartbeat idle watchdog tears down everything automatically.
+ */
+class AgentWebRtcStreamer(
+    private val context: Context,
+    private val captureController: ShizukuCaptureController,
+    private val scope: CoroutineScope,
+    private val sendSignal: (peerId: String, payload: WebRtcSignalPayload) -> Unit,
+) {
+    @Volatile private var activeSessionId: String? = null
+    @Volatile private var activePeerId: String? = null
+    private var peerConnection: PeerConnection? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var captureSurface: Surface? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
+    private var watchdogJob: Job? = null
+    private val lastHeartbeatMs = AtomicLong(0L)
+
+    fun hasActiveStream(): Boolean = activeSessionId != null && peerConnection != null
+
+    fun handleIncomingSignal(
+        peerId: String,
+        signal: WebRtcSignalPayload,
+        turnCreds: TurnCredentialsDto?,
+        hotspotDirectOnly: Boolean,
+    ) {
+        when (signal.kind) {
+            "offer" -> startSession(peerId, signal, turnCreds, hotspotDirectOnly)
+            "ice" -> {
+                if (signal.sessionId == activeSessionId && !signal.candidate.isNullOrBlank()) {
+                    peerConnection?.addIceCandidate(
+                        IceCandidate(signal.sdpMid ?: "0", signal.sdpMLineIndex ?: 0, signal.candidate),
+                    )
+                }
+            }
+            "heartbeat" -> {
+                if (signal.sessionId == activeSessionId) {
+                    lastHeartbeatMs.set(System.currentTimeMillis())
+                }
+            }
+            "stop" -> {
+                if (signal.sessionId == activeSessionId || signal.sessionId.isBlank()) {
+                    stopSession()
+                }
+            }
+        }
+    }
+
+    private fun startSession(
+        peerId: String,
+        offer: WebRtcSignalPayload,
+        turnCreds: TurnCredentialsDto?,
+        hotspotDirectOnly: Boolean,
+    ) {
+        stopSession()
+        val offerSdp = offer.sdp ?: return
+        activeSessionId = offer.sessionId
+        activePeerId = peerId
+        lastHeartbeatMs.set(System.currentTimeMillis())
+
+        scope.launch(Dispatchers.Default) {
+            val factory = WebRtcCore.getPeerConnectionFactory(context)
+            val iceServers = WebRtcCore.buildIceServers(turnCreds, hotspotDirectOnly)
+            val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            }
+
+            val pc = factory.createPeerConnection(
+                rtcConfig,
+                object : PeerConnection.Observer {
+                    override fun onIceCandidate(candidate: IceCandidate) {
+                        sendSignal(
+                            peerId,
+                            WebRtcSignalPayload(
+                                sessionId = offer.sessionId,
+                                kind = "ice",
+                                candidate = candidate.sdp,
+                                sdpMid = candidate.sdpMid,
+                                sdpMLineIndex = candidate.sdpMLineIndex,
+                            ),
+                        )
+                    }
+
+                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                        if (state == PeerConnection.IceConnectionState.FAILED ||
+                            state == PeerConnection.IceConnectionState.CLOSED
+                        ) {
+                            stopSession()
+                        }
+                    }
+
+                    override fun onSignalingChange(s: PeerConnection.SignalingState?) = Unit
+                    override fun onIceConnectionReceivingChange(b: Boolean) = Unit
+                    override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) = Unit
+                    override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) = Unit
+                    override fun onAddStream(s: MediaStream?) = Unit
+                    override fun onRemoveStream(s: MediaStream?) = Unit
+                    override fun onDataChannel(dc: DataChannel?) = Unit
+                    override fun onRenegotiationNeeded() = Unit
+                    override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) = Unit
+                },
+            ) ?: run {
+                emitError(peerId, offer.sessionId, "Failed to create PeerConnection")
+                return@launch
+            }
+            peerConnection = pc
+
+            // Compute capture dimensions matching requested maxHeight (540p / 720p / 900p)
+            val maxHeight = offer.maxHeight.coerceIn(360, 1080)
+            val maxWidth = (maxHeight * 16) / 9
+            val maxFps = offer.maxFps.coerceIn(5, 25)
+            val maxBitrateKbps = offer.maxBitrateKbps.coerceIn(250, 1500)
+
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay?.getRealMetrics(metrics)
+            val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else 240
+
+            // Zero-copy GPU Surface bridged from WebRTC SurfaceTextureHelper -> Shizuku uid 2000 VirtualDisplay
+            val sth = SurfaceTextureHelper.create("kc-webrtc-capture", WebRtcCore.getEglBase().eglBaseContext)
+            surfaceTextureHelper = sth
+            val vSource = factory.createVideoSource(true)
+            videoSource = vSource
+            sth.setTextureSize(maxWidth, maxHeight)
+            val surface = Surface(sth.surfaceTexture)
+            captureSurface = surface
+
+            val mirrorResult = captureController.startMirror(surface, maxWidth, maxHeight, dpi)
+            if (mirrorResult.isFailure) {
+                val msg = mirrorResult.exceptionOrNull()?.message ?: "Shizuku inactive — restart kirizuku on tablet"
+                emitError(peerId, offer.sessionId, msg)
+                stopSession()
+                return@launch
+            }
+
+            sth.startListening { frame: VideoFrame ->
+                vSource.capturerObserver.onFrameCaptured(frame)
+            }
+
+            val track = factory.createVideoTrack("kc-screen-video", vSource)
+            videoTrack = track
+
+            val init = RtpTransceiver.RtpTransceiverInit(
+                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
+                listOf("kc-stream"),
+                listOf(
+                    RtpParameters.Encoding(null, true, 1.0).apply {
+                        maxBitrateBps = maxBitrateKbps * 1000
+                        maxFramerate = maxFps
+                    },
+                ),
+            )
+            val transceiver = pc.addTransceiver(track, init)
+            WebRtcCore.applyCodecPreferences(factory, transceiver, offer.preferredCodec)
+
+            pc.setRemoteDescription(
+                SimpleSdpObserver(
+                    onSuccess = {
+                        pc.createAnswer(
+                            SimpleSdpObserver(
+                                onCreateSuccess = { answerSdp ->
+                                    pc.setLocalDescription(
+                                        SimpleSdpObserver(
+                                            onSuccess = {
+                                                // Re-apply sender encoding caps after SDP negotiation
+                                                applyEncodingLimits(transceiver, maxBitrateKbps, maxFps)
+                                                sendSignal(
+                                                    peerId,
+                                                    WebRtcSignalPayload(
+                                                        sessionId = offer.sessionId,
+                                                        kind = "answer",
+                                                        sdp = answerSdp.description,
+                                                        preferredCodec = offer.preferredCodec,
+                                                        maxHeight = maxHeight,
+                                                        maxFps = maxFps,
+                                                        maxBitrateKbps = maxBitrateKbps,
+                                                    ),
+                                                )
+                                                startWatchdog()
+                                            },
+                                            onFailure = { err ->
+                                                emitError(peerId, offer.sessionId, "setLocalDescription: $err")
+                                                stopSession()
+                                            },
+                                        ),
+                                        answerSdp,
+                                    )
+                                },
+                                onFailure = { err ->
+                                    emitError(peerId, offer.sessionId, "createAnswer: $err")
+                                    stopSession()
+                                },
+                            ),
+                            MediaConstraints(),
+                        )
+                    },
+                    onFailure = { err ->
+                        emitError(peerId, offer.sessionId, "setRemoteDescription: $err")
+                        stopSession()
+                    },
+                ),
+                SessionDescription(SessionDescription.Type.OFFER, offerSdp),
+            )
+        }
+    }
+
+    private fun applyEncodingLimits(transceiver: RtpTransceiver, maxBitrateKbps: Int, maxFps: Int) {
+        runCatching {
+            val sender = transceiver.sender
+            val params = sender.parameters
+            params.encodings?.forEach { enc ->
+                enc.maxBitrateBps = maxBitrateKbps * 1000
+                enc.maxFramerate = maxFps
+            }
+            sender.parameters = params
+        }
+    }
+
+    private fun startWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch(Dispatchers.Default) {
+            while (isActive && hasActiveStream()) {
+                delay(3_000L)
+                val silentMs = System.currentTimeMillis() - lastHeartbeatMs.get()
+                if (silentMs >= WATCHDOG_TIMEOUT_MS) {
+                    Log.i(TAG, "Viewer heartbeat timeout (${silentMs}ms) — tearing down on-demand stream")
+                    stopSession()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun emitError(peerId: String, sessionId: String, message: String) {
+        sendSignal(
+            peerId,
+            WebRtcSignalPayload(
+                sessionId = sessionId,
+                kind = "error",
+                error = message,
+            ),
+        )
+    }
+
+    @Synchronized
+    fun stopSession() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        activeSessionId = null
+        activePeerId = null
+
+        runCatching { captureController.stopMirror() }
+        runCatching { surfaceTextureHelper?.stopListening() }
+        runCatching { captureSurface?.release() }
+        captureSurface = null
+        runCatching { videoTrack?.dispose() }
+        videoTrack = null
+        runCatching { videoSource?.dispose() }
+        videoSource = null
+        runCatching { surfaceTextureHelper?.dispose() }
+        surfaceTextureHelper = null
+        runCatching { peerConnection?.close() }
+        runCatching { peerConnection?.dispose() }
+        peerConnection = null
+    }
+
+    companion object {
+        private const val TAG = "AgentWebRtcStreamer"
+        private const val WATCHDOG_TIMEOUT_MS = 15_000L
+    }
+}
+
+private class SimpleSdpObserver(
+    private val onSuccess: () -> Unit = {},
+    private val onCreateSuccess: (SessionDescription) -> Unit = {},
+    private val onFailure: (String) -> Unit = {},
+) : SdpObserver {
+    override fun onCreateSuccess(sdp: SessionDescription) = onCreateSuccess.invoke(sdp)
+    override fun onSetSuccess() = onSuccess.invoke()
+    override fun onCreateFailure(err: String?) = onFailure.invoke(err ?: "unknown")
+    override fun onSetFailure(err: String?) = onFailure.invoke(err ?: "unknown")
+}

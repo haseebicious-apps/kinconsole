@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server:
+    name: Go Signaling Broker & Web Dashboard
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: Test with Race Detector
+        run: go test -race -v ./...
+      - name: Cross-compile linux/arm64 & linux/amd64
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/kinconsole-broker-linux-arm64 ./cmd/broker
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/kinconsole-broker-linux-amd64 ./cmd/broker
+
+  android:
+    name: Android Parent & Agent (Tests + Lint)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Unit Tests & Lint
+        run: |
+          chmod +x gradlew
+          ./gradlew :core-protocol:test testParentDebugUnitTest testAgentDebugUnitTest lintParentDebug lintAgentDebug
+      - name: Verify Zero VpnService & No Cleartext Traffic in Merged Manifests
+        run: |
+          ./gradlew processParentDebugMainManifest processAgentDebugMainManifest
+          for m in app/build/intermediates/merged_manifest/parentDebug/processParentDebugMainManifest/AndroidManifest.xml \
+                   app/build/intermediates/merged_manifest/agentDebug/processAgentDebugMainManifest/AndroidManifest.xml; do
+            echo "Checking $m"
+            ! grep -q "BIND_VPN_SERVICE" "$m"
+            ! grep -q 'usesCleartextTraffic="true"' "$m"
+          done

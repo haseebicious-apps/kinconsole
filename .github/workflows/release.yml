@@ -1,0 +1,113 @@
+name: Release (Signed APKs + Broker Binaries)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Tests Before Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - name: Go Vet & Tests
+        working-directory: server
+        run: go vet ./... && go test -race ./...
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Android Unit Tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :core-protocol:test testParentDebugUnitTest testAgentDebugUnitTest
+
+  build-and-publish:
+    name: Build & Publish Private Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve Release Tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Release Keystore & Build Signed APKs
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEY_BASE64 || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD || secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: Neither SIGNING_KEY_BASE64 nor KEYSTORE_BASE64 secret is configured."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$RUNNER_TEMP/release.jks"
+          export KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          chmod +x gradlew
+          ./gradlew assembleParentRelease assembleAgentRelease
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          cp app/build/outputs/apk/parent/release/app-parent-release.apk \
+             "$RUNNER_TEMP/release-assets/KinConsole-Parent-${{ steps.meta.outputs.tag }}-universal.apk"
+          cp app/build/outputs/apk/agent/release/app-agent-release.apk \
+             "$RUNNER_TEMP/release-assets/KinConsole-Agent-${{ steps.meta.outputs.tag }}-universal.apk"
+
+      - name: Clean Up Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+
+      - name: Cross-Compile Go Broker (linux/arm64 + linux/amd64)
+        working-directory: server
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+            -o "$RUNNER_TEMP/release-assets/kinconsole-broker-${{ steps.meta.outputs.tag }}-linux-arm64" ./cmd/broker
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+            -o "$RUNNER_TEMP/release-assets/kinconsole-broker-${{ steps.meta.outputs.tag }}-linux-amd64" ./cmd/broker
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: ${{ runner.temp }}/release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish Private GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: KinConsole ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/release-assets/KinConsole-Parent-${{ steps.meta.outputs.tag }}-universal.apk
+            ${{ runner.temp }}/release-assets/KinConsole-Agent-${{ steps.meta.outputs.tag }}-universal.apk
+            ${{ runner.temp }}/release-assets/kinconsole-broker-${{ steps.meta.outputs.tag }}-linux-arm64
+            ${{ runner.temp }}/release-assets/kinconsole-broker-${{ steps.meta.outputs.tag }}-linux-amd64
+            ${{ runner.temp }}/release-assets/SHA256SUMS.txt

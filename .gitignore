@@ -1,0 +1,21 @@
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+*.jks
+*.keystore
+
+# Go
+server/kinconsole-broker*
+server/dist/
+
+# Deploy secrets & runtime state
+deploy/.env
+deploy/data/
+deploy/rustdesk-data/
+
+# OS / IDE
+.DS_Store
+.idea/
+*.iml

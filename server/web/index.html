@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KinConsole — Family Live Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="login-overlay" class="overlay hidden">
+    <form id="login-form" class="card login-card">
+      <div class="brand">
+        <span class="dot"></span>
+        <h1>KinConsole</h1>
+      </div>
+      <p class="muted">Private Family Live Screen &amp; Check-In Console</p>
+      <label class="field">
+        <span>Admin Passphrase</span>
+        <input id="passphrase-input" type="password" autocomplete="current-password" required placeholder="Enter household passphrase" />
+      </label>
+      <div id="login-error" class="error-text hidden"></div>
+      <button type="submit" class="btn btn-primary full">Sign In</button>
+    </form>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="dot live"></span>
+      <strong>KinConsole</strong>
+      <span id="ws-status" class="pill pill-muted">Disconnected</span>
+      <span id="household-badge" class="pill pill-muted"></span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-refresh" class="btn btn-ghost">Refresh</button>
+      <button id="btn-enroll" class="btn btn-ghost">New Pairing Token</button>
+      <button id="btn-events" class="btn btn-ghost">Tamper &amp; Event Log</button>
+      <button id="btn-logout" class="btn btn-ghost">Sign Out</button>
+    </div>
+  </header>
+
+  <div id="tamper-banner" class="tamper-banner hidden"></div>
+
+  <main class="layout">
+    <section class="fleet-section">
+      <div class="section-header">
+        <h2>Devices &amp; Side-by-Side Live View</h2>
+        <div class="quality-controls">
+          <label>
+            Res
+            <select id="global-height">
+              <option value="540">540p</option>
+              <option value="720" selected>720p</option>
+              <option value="900">900p</option>
+            </select>
+          </label>
+          <label>
+            FPS
+            <select id="global-fps">
+              <option value="10">10 fps</option>
+              <option value="15" selected>15 fps</option>
+              <option value="20">20 fps</option>
+            </select>
+          </label>
+          <label>
+            Codec
+            <select id="global-codec">
+              <option value="H265" selected>H.265 → H.264</option>
+              <option value="H264">H.264 Only</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div id="device-grid" class="device-grid">
+        <div class="empty-state">No paired devices yet. Pair a tablet using the Parent Android app or an enrollment token.</div>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <section class="card composer-card">
+        <h3>Quick Alert &amp; Countdown</h3>
+        <div class="presets">
+          <button class="chip" data-title="Dinner in 5 min" data-body="Please wrap up your game — dinner is ready in 5 minutes." data-sec="300" data-tier="soft_banner">Dinner in 5 min</button>
+          <button class="chip" data-title="Wrap up in 2 min" data-body="2 minutes left before screen break." data-sec="120" data-tier="soft_banner">Wrap up in 2 min</button>
+          <button class="chip" data-title="Pause &amp; come downstairs" data-body="Please pause now and come downstairs." data-sec="60" data-tier="hard_modal">Pause &amp; come downstairs</button>
+        </div>
+
+        <label class="field">
+          <span>Target Device</span>
+          <select id="alert-target"></select>
+        </label>
+        <div class="row">
+          <label class="field">
+            <span>Tier</span>
+            <select id="alert-tier">
+              <option value="soft_banner">Soft Banner</option>
+              <option value="hard_modal">Hard Modal</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Duration (sec)</span>
+            <input id="alert-duration" type="number" min="10" max="1800" value="60" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Title</span>
+          <input id="alert-title" type="text" placeholder="Dinner in 5 min" />
+        </label>
+        <label class="field">
+          <span>Message</span>
+          <textarea id="alert-body" rows="2" placeholder="Message displayed on child's screen"></textarea>
+        </label>
+        <div class="row checks">
+          <label><input id="alert-tts" type="checkbox" checked /> Speak via TTS</label>
+          <label><input id="alert-ack" type="checkbox" checked /> Require "Got It" ACK</label>
+        </div>
+        <button id="btn-send-alert" class="btn btn-primary full">Send Alert</button>
+        <div id="alert-status" class="status-line"></div>
+      </section>
+
+      <section class="card events-card">
+        <div class="section-header compact">
+          <h3>Recent Activity &amp; Tamper Log</h3>
+        </div>
+        <ul id="event-list" class="event-list"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <div id="snapshot-modal" class="overlay hidden">
+    <div class="card modal-card">
+      <div class="section-header compact">
+        <h3 id="snapshot-title">Snapshot</h3>
+        <button id="btn-close-snapshot" class="btn btn-ghost">Close</button>
+      </div>
+      <img id="snapshot-img" alt="Captured screen snapshot" />
+      <div class="modal-footer">
+        <span id="snapshot-meta" class="muted"></span>
+        <a id="snapshot-download" class="btn btn-primary" download="kinconsole-snapshot.webp">Download WebP</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="enroll-modal" class="overlay hidden">
+    <div class="card modal-card small">
+      <div class="section-header compact">
+        <h3>Single-Use Enrollment Token (10 min)</h3>
+        <button id="btn-close-enroll" class="btn btn-ghost">Close</button>
+      </div>
+      <p class="muted">Use this token in the Parent Android app or CLI bootstrap to pair a new device.</p>
+      <pre id="enroll-output" class="code-box"></pre>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

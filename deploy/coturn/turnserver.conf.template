@@ -1,0 +1,47 @@
+# KinConsole coturn configuration template (rendered at container startup)
+listening-port=3478
+tls-listening-port=5349
+
+# Uncomment to bind TCP 443 directly when using a dedicated OCI secondary public IP
+# or behind an SNI TCP multiplexer (see deploy/README.md):
+# alt-tls-listening-port=443
+
+realm=${TURN_DOMAIN}
+server-name=${TURN_DOMAIN}
+external-ip=${PUBLIC_IP}
+
+# Ephemeral REST API HMAC-SHA1 credentials shared with kinconsole-broker
+use-auth-secret
+static-auth-secret=${TURN_SECRET}
+
+# TLS certificates auto-renewed by Caddy
+cert=${TURN_CERT}
+pkey=${TURN_KEY}
+
+# Compact UDP relay surface sized for family scale
+min-port=49152
+max-port=49300
+
+fingerprint
+lt-cred-mech
+no-tlsv1
+no-tlsv1_1
+no-cli
+no-multicast-peers
+
+# Block SSRF / relaying to private or loopback addresses on the VPS
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=::1
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+total-quota=100
+bps-capacity=0
+stale-nonce=600
+log-file=stdout

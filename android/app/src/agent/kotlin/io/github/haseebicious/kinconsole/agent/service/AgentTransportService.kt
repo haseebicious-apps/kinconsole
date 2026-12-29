@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -23,6 +24,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.github.haseebicious.kinconsole.agent.capture.AgentWebRtcStreamer
 import io.github.haseebicious.kinconsole.agent.capture.ShizukuCaptureController
 import io.github.haseebicious.kinconsole.agent.overlay.AlertOverlayManager
@@ -162,13 +164,17 @@ class AgentTransportService : Service() {
         startForegroundCompat(buildNotification("Starting KinConsole Agent…"))
 
         runCatching { connectivityManager.registerDefaultNetworkCallback(networkCallback) }
-        registerReceiver(
-            screenReceiver,
-            IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_SCREEN_OFF)
-            },
-        )
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
 
         scope.launch {
             identity = repo.getOrCreateIdentity()
@@ -234,8 +240,10 @@ class AgentTransportService : Service() {
                 if (mode == ConnectionMode.CLOUD) {
                     consecutiveCloudFailures.set(0)
                     cloudProbeJob?.cancel()
+                    _connectionDetail.value = "Connected (Cloud)"
                     updateNotification("Connected (Cloud)")
                 } else {
+                    _connectionDetail.value = "Connected (Direct Pinned TLS)"
                     updateNotification("Connected (Hotspot Direct)")
                     startCloudReachabilityProbe()
                 }
@@ -250,6 +258,7 @@ class AgentTransportService : Service() {
             onEnvelope = { env -> handleEnvelope(env) },
             onDisconnected = { reason ->
                 _connectionMode.value = ConnectionMode.DISCONNECTED
+                _connectionDetail.value = "Reconnecting ($reason)"
                 Log.w(TAG, "Transport disconnected: $reason")
                 if (signalingClient?.currentMode != ConnectionMode.HOTSPOT_DIRECT) {
                     consecutiveCloudFailures.incrementAndGet()
@@ -260,24 +269,28 @@ class AgentTransportService : Service() {
         )
         signalingClient = client
 
-        val shouldTryHotspot = (consecutiveCloudFailures.get() >= 2 || cfg.brokerWss.isBlank()) &&
+        val shouldTryLocalDirect = (consecutiveCloudFailures.get() >= 2 || !cfg.hasRealCloudBroker) &&
             cfg.hotspotCertSha256.length == 64 &&
             isOnWifi()
 
-        if (shouldTryHotspot) {
-            val gw = findHotspotGatewayIpv4()
-            if (gw != null) {
-                Log.i(TAG, "Switching to Offline Hotspot Direct Mode via gateway $gw:${cfg.hotspotPort}")
-                updateNotification("Connecting Hotspot ($gw)…")
-                client.connectHotspotDirect(gw, cfg.hotspotPort, cfg.hotspotCertSha256)
+        if (shouldTryLocalDirect) {
+            val directTarget = findDirectParentHost(cfg)
+            if (directTarget != null) {
+                Log.i(TAG, "Connecting in Direct Pinned-TLS Mode via $directTarget:${cfg.hotspotPort}")
+                _connectionDetail.value = "Connecting Direct ($directTarget:${cfg.hotspotPort})…"
+                updateNotification("Connecting Direct ($directTarget)…")
+                client.connectHotspotDirect(directTarget, cfg.hotspotPort, cfg.hotspotCertSha256)
                 return
             }
         }
 
-        if (cfg.brokerWss.startsWith("wss://")) {
+        if (cfg.hasRealCloudBroker) {
+            _connectionDetail.value = "Connecting Cloud…"
             updateNotification("Connecting Cloud…")
             client.connectCloud(cfg.brokerWss)
         } else {
+            _connectionDetail.value = "Waiting for Wi-Fi / Parent Direct Host…"
+            updateNotification("Waiting for Parent Local/Hotspot Host…")
             scheduleReconnect(immediate = false)
         }
     }
@@ -302,8 +315,8 @@ class AgentTransportService : Service() {
      */
     private fun startCloudReachabilityProbe() {
         cloudProbeJob?.cancel()
+        if (!config.hasRealCloudBroker) return
         val brokerUrl = config.brokerWss
-        if (!brokerUrl.startsWith("wss://")) return
         cloudProbeJob = scope.launch {
             while (isActive && _connectionMode.value == ConnectionMode.HOTSPOT_DIRECT) {
                 delay(60_000L)
@@ -323,6 +336,21 @@ class AgentTransportService : Service() {
         val active = connectivityManager.activeNetwork ?: return false
         val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun findDirectParentHost(cfg: PairingConfig): String? {
+        // Prefer hotspot default gateway when tethered directly to Parent phone,
+        // and fall back to QR-provided Parent LAN IP when both are on Home Wi-Fi.
+        val gw = findHotspotGatewayIpv4()
+        val savedLocal = cfg.localDirectHost.takeIf {
+            it.isNotBlank() && io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(it)
+        }
+        // Alternate between savedLocal (home Wi-Fi parent IP) and gateway (hotspot IP) on retries
+        return if (savedLocal != null && (backoffIndex % 2 == 0 || gw == null)) {
+            savedLocal
+        } else {
+            gw ?: savedLocal
+        }
     }
 
     private fun findHotspotGatewayIpv4(): String? {
@@ -372,11 +400,15 @@ class AgentTransportService : Service() {
                     val res = captureController.captureSingleFrame(req.maxWidth, req.quality)
                     val payload = if (res.isSuccess) {
                         val bytes = res.getOrThrow()
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        val snapW = if (opts.outWidth > 0) opts.outWidth else req.maxWidth
+                        val snapH = if (opts.outHeight > 0) opts.outHeight else (req.maxWidth * 10) / 16
                         SnapshotResponsePayload(
                             requestId = req.requestId,
                             mime = "image/webp",
-                            width = req.maxWidth,
-                            height = (req.maxWidth * 10) / 16,
+                            width = snapW,
+                            height = snapH,
                             base64Data = Base64.getEncoder().encodeToString(bytes),
                             capturedTs = System.currentTimeMillis(),
                         )
@@ -552,11 +584,16 @@ class AgentTransportService : Service() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIF_ID_FG,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
+            runCatching {
+                startForeground(
+                    NOTIF_ID_FG,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            }.onFailure {
+                // Safe fallback if OEM restricts connectedDevice FGS type
+                startForeground(NOTIF_ID_FG, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
         } else {
             startForeground(NOTIF_ID_FG, notification)
         }
@@ -574,6 +611,23 @@ class AgentTransportService : Service() {
         @Volatile private var activeInstance: AgentTransportService? = null
         private val _connectionMode = MutableStateFlow(ConnectionMode.DISCONNECTED)
         val connectionMode: StateFlow<ConnectionMode> = _connectionMode
+        private val _connectionDetail = MutableStateFlow("Not paired yet")
+        val connectionDetail: StateFlow<String> = _connectionDetail
+
+        fun showTestOverlay(context: Context) {
+            activeInstance?.overlayManager?.showAlert(
+                AlertPayload(
+                    alertId = "local-test",
+                    tier = "soft_banner",
+                    title = "KinConsole Overlay Test",
+                    body = "Floating banners and voice announcements are working!",
+                    durationSec = 10,
+                    ttsText = "KinConsole overlay test successful",
+                    requireAck = false,
+                    soundProfile = "chime",
+                ),
+            )
+        }
 
         fun start(context: Context, reconnect: Boolean = false) {
             val intent = Intent(context, AgentTransportService::class.java).apply {

@@ -245,5 +245,28 @@ class HotspotTlsServer(
                 }
             }.getOrDefault(false)
         }
+
+        /** Finds this Parent phone's local RFC 1918 Wi-Fi or Hotspot IPv4 address for direct local pairing. */
+        fun findLocalRfc1918Ipv4(): String? {
+            return runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                val candidates = mutableListOf<Pair<Int, String>>()
+                for (iface in ifaces) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val priority = when {
+                        iface.name.startsWith("ap") || iface.name.startsWith("swlan") || iface.name.startsWith("softap") -> 1
+                        iface.name.startsWith("wlan") -> 2
+                        else -> 3
+                    }
+                    for (addr in iface.inetAddresses.toList()) {
+                        val host = addr.hostAddress ?: continue
+                        if (io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(host)) {
+                            candidates += priority to host
+                        }
+                    }
+                }
+                candidates.minByOrNull { it.first }?.second
+            }.getOrNull()
+        }
     }
 }

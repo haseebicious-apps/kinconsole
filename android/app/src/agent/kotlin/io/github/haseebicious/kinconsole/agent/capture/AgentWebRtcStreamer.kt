@@ -1,10 +1,15 @@
 package io.github.haseebicious.kinconsole.agent.capture
 
 import android.content.Context
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
+import io.github.haseebicious.kinconsole.protocol.DisplayScaleMath
 import io.github.haseebicious.kinconsole.protocol.WebRtcSignalPayload
 import io.github.haseebicious.kinconsole.shared.network.TurnCredentialsDto
 import io.github.haseebicious.kinconsole.shared.webrtc.WebRtcCore
@@ -28,13 +33,17 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * On-demand Agent WebRTC streamer:
  *  - Zero background encoding: starts VirtualDisplay + MediaCodec ONLY when an offer arrives.
- *  - Zero-copy GPU path: passes SurfaceTextureHelper's android.view.Surface across Shizuku AIDL.
+ *  - Zero-copy GPU path: passes SurfaceTextureHelper's android.view.Surface across Shizuku AIDL
+ *    with exact aspect-ratio-preserving 16-aligned dimensions synced across rotations.
  *  - Dual-Codec Option 1: H.265 preferred, H.264 fallback via RtpTransceiver.setCodecPreferences.
+ *  - Buffers early ICE candidates until setRemoteDescription completes so none are dropped.
  *  - Strict 15-second viewer heartbeat idle watchdog tears down everything automatically.
  */
 class AgentWebRtcStreamer(
@@ -51,7 +60,12 @@ class AgentWebRtcStreamer(
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var watchdogJob: Job? = null
+    private var rotationListener: DisplayManager.DisplayListener? = null
+    private var lastRotation: Int = -1
+    private var currentMaxShortEdge: Int = 720
     private val lastHeartbeatMs = AtomicLong(0L)
+    private val remoteDescReady = AtomicBoolean(false)
+    private val pendingIce = ConcurrentLinkedQueue<IceCandidate>()
 
     fun hasActiveStream(): Boolean = activeSessionId != null && peerConnection != null
 
@@ -65,9 +79,12 @@ class AgentWebRtcStreamer(
             "offer" -> startSession(peerId, signal, turnCreds, hotspotDirectOnly)
             "ice" -> {
                 if (signal.sessionId == activeSessionId && !signal.candidate.isNullOrBlank()) {
-                    peerConnection?.addIceCandidate(
-                        IceCandidate(signal.sdpMid ?: "0", signal.sdpMLineIndex ?: 0, signal.candidate),
-                    )
+                    val cand = IceCandidate(signal.sdpMid ?: "0", signal.sdpMLineIndex ?: 0, signal.candidate)
+                    if (remoteDescReady.get()) {
+                        peerConnection?.addIceCandidate(cand)
+                    } else {
+                        pendingIce.add(cand)
+                    }
                 }
             }
             "heartbeat" -> {
@@ -94,6 +111,8 @@ class AgentWebRtcStreamer(
         activeSessionId = offer.sessionId
         activePeerId = peerId
         lastHeartbeatMs.set(System.currentTimeMillis())
+        remoteDescReady.set(false)
+        pendingIce.clear()
 
         scope.launch(Dispatchers.Default) {
             val factory = WebRtcCore.getPeerConnectionFactory(context)
@@ -143,33 +162,33 @@ class AgentWebRtcStreamer(
             }
             peerConnection = pc
 
-            // Compute capture dimensions matching requested maxHeight (540p / 720p / 900p)
-            val maxHeight = offer.maxHeight.coerceIn(360, 1080)
-            val maxWidth = (maxHeight * 16) / 9
+            // Compute exact aspect-ratio-preserving capture dimensions (portrait or landscape)
+            val maxShortEdge = offer.maxHeight.coerceIn(360, 1080)
+            currentMaxShortEdge = maxShortEdge
             val maxFps = offer.maxFps.coerceIn(5, 25)
             val maxBitrateKbps = offer.maxBitrateKbps.coerceIn(250, 1500)
 
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay?.getRealMetrics(metrics)
-            val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else 240
+            val (captureW, captureH, dpi, rotation) = computeRealDisplayCaptureSize(maxShortEdge)
+            lastRotation = rotation
 
             // Zero-copy GPU Surface bridged from WebRTC SurfaceTextureHelper -> Shizuku uid 2000 VirtualDisplay
             val sth = SurfaceTextureHelper.create("kc-webrtc-capture", WebRtcCore.getEglBase().eglBaseContext)
             surfaceTextureHelper = sth
             val vSource = factory.createVideoSource(true)
             videoSource = vSource
-            sth.setTextureSize(maxWidth, maxHeight)
+            sth.setTextureSize(captureW, captureH)
             val surface = Surface(sth.surfaceTexture)
             captureSurface = surface
 
-            val mirrorResult = captureController.startMirror(surface, maxWidth, maxHeight, dpi)
+            val mirrorResult = captureController.startMirror(surface, captureW, captureH, dpi)
             if (mirrorResult.isFailure) {
                 val msg = mirrorResult.exceptionOrNull()?.message ?: "Shizuku inactive — restart kirizuku on tablet"
                 emitError(peerId, offer.sessionId, msg)
                 stopSession()
                 return@launch
             }
+
+            registerRotationSync(sth)
 
             sth.startListening { frame: VideoFrame ->
                 vSource.capturerObserver.onFrameCaptured(frame)
@@ -194,13 +213,17 @@ class AgentWebRtcStreamer(
             pc.setRemoteDescription(
                 SimpleSdpObserver(
                     onSuccess = {
+                        remoteDescReady.set(true)
+                        while (true) {
+                            val cand = pendingIce.poll() ?: break
+                            pc.addIceCandidate(cand)
+                        }
                         pc.createAnswer(
                             SimpleSdpObserver(
                                 onCreateSuccess = { answerSdp ->
                                     pc.setLocalDescription(
                                         SimpleSdpObserver(
                                             onSuccess = {
-                                                // Re-apply sender encoding caps after SDP negotiation
                                                 applyEncodingLimits(transceiver, maxBitrateKbps, maxFps)
                                                 sendSignal(
                                                     peerId,
@@ -209,7 +232,7 @@ class AgentWebRtcStreamer(
                                                         kind = "answer",
                                                         sdp = answerSdp.description,
                                                         preferredCodec = offer.preferredCodec,
-                                                        maxHeight = maxHeight,
+                                                        maxHeight = maxShortEdge,
                                                         maxFps = maxFps,
                                                         maxBitrateKbps = maxBitrateKbps,
                                                     ),
@@ -240,6 +263,41 @@ class AgentWebRtcStreamer(
                 SessionDescription(SessionDescription.Type.OFFER, offerSdp),
             )
         }
+    }
+
+    private data class CaptureGeom(val width: Int, val height: Int, val dpi: Int, val rotation: Int)
+
+    private fun computeRealDisplayCaptureSize(maxShortEdge: Int): CaptureGeom {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (display ?: wm.defaultDisplay)?.getRealMetrics(metrics)
+        val rawW = if (metrics.widthPixels > 0) metrics.widthPixels else 1280
+        val rawH = if (metrics.heightPixels > 0) metrics.heightPixels else 720
+        val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else 240
+        val aligned = DisplayScaleMath.computeAlignedSize(rawW, rawH, maxShortEdge)
+        return CaptureGeom(aligned.width, aligned.height, dpi, display?.rotation ?: 0)
+    }
+
+    private fun registerRotationSync(sth: SurfaceTextureHelper) {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        rotationListener?.let { dm.unregisterDisplayListener(it) }
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                val geom = computeRealDisplayCaptureSize(currentMaxShortEdge)
+                if (geom.rotation != lastRotation) {
+                    lastRotation = geom.rotation
+                    runCatching { sth.setTextureSize(geom.width, geom.height) }
+                }
+            }
+        }
+        rotationListener = listener
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
     }
 
     private fun applyEncodingLimits(transceiver: RtpTransceiver, maxBitrateKbps: Int, maxFps: Int) {
@@ -286,7 +344,15 @@ class AgentWebRtcStreamer(
         watchdogJob = null
         activeSessionId = null
         activePeerId = null
+        remoteDescReady.set(false)
+        pendingIce.clear()
 
+        runCatching {
+            rotationListener?.let {
+                (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(it)
+            }
+            rotationListener = null
+        }
         runCatching { captureController.stopMirror() }
         runCatching { surfaceTextureHelper?.stopListening() }
         runCatching { captureSurface?.release() }

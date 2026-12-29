@@ -11,12 +11,13 @@ import java.util.zip.Inflater
 @Serializable
 data class PairingQrPayload(
     val v: Int = ProtocolConstants.VERSION,
-    @SerialName("broker_wss") val brokerWss: String,
+    @SerialName("broker_wss") val brokerWss: String = "",
     @SerialName("household_id") val householdId: String,
     @SerialName("enrollment_token") val enrollmentToken: String,
     @SerialName("parent_pubkey") val parentPubkey: String,
     @SerialName("hotspot_cert_sha256") val hotspotCertSha256: String,
     @SerialName("hotspot_port") val hotspotPort: Int = 8443,
+    @SerialName("local_host") val localHost: String? = null,
 )
 
 object QrPairingCodec {
@@ -85,10 +86,15 @@ object QrPairingCodec {
         }
 
         require(payload.v == ProtocolConstants.VERSION) { "Unsupported pairing version: ${payload.v}" }
-        require(payload.brokerWss.startsWith("wss://")) { "Broker URL must use wss://" }
+        require(payload.brokerWss.isEmpty() || payload.brokerWss.startsWith("wss://")) { "Broker URL must use wss://" }
         require(payload.householdId.isNotBlank()) { "household_id must not be blank" }
         require(payload.hotspotCertSha256.length == 64) { "hotspot_cert_sha256 must be 64 hex chars" }
         require(payload.hotspotPort in 1..65535) { "hotspot_port out of range" }
+        if (!payload.localHost.isNullOrBlank()) {
+            require(PinnedTlsVerifier.isRfc1918PrivateIpv4(payload.localHost)) {
+                "local_host must be an RFC 1918 private IPv4 address"
+            }
+        }
         return payload
     }
 }

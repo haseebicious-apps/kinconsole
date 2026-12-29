@@ -2,6 +2,10 @@ package io.github.haseebicious.kinconsole.parent
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Environment
 import android.provider.MediaStore
 import io.github.haseebicious.kinconsole.parent.hotspot.HotspotHostService
@@ -24,10 +28,13 @@ import io.github.haseebicious.kinconsole.protocol.WebRtcSignalPayload
 import io.github.haseebicious.kinconsole.shared.network.ConnectionMode
 import io.github.haseebicious.kinconsole.shared.network.SignalingClient
 import io.github.haseebicious.kinconsole.shared.storage.IdentityRepository
+import io.github.haseebicious.kinconsole.shared.storage.PairedDeviceRecord
 import io.github.haseebicious.kinconsole.shared.storage.PairingConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -35,6 +42,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
 
 data class ChildDeviceState(
     val deviceId: String,
@@ -55,27 +64,39 @@ data class ConsoleEventItem(
     val isTamper: Boolean = false,
 )
 
+data class SnapshotPreview(
+    val deviceName: String,
+    val bitmap: Bitmap,
+    val width: Int,
+    val height: Int,
+    val savedPath: String?,
+)
+
 data class ParentUiState(
     val parentDeviceId: String = "",
     val config: PairingConfig = PairingConfig(),
     val cloudMode: ConnectionMode = ConnectionMode.DISCONNECTED,
     val hotspotServerRunning: Boolean = false,
+    val localHostIp: String = "",
     val hotspotCertSha256: String = "",
     val devices: Map<String, ChildDeviceState> = emptyMap(),
     val activeTamperAlert: String? = null,
     val lastAckBanner: String? = null,
     val lastSnapshotInfo: String? = null,
+    val snapshotPreview: SnapshotPreview? = null,
     val pairingQrString: String = "",
     val events: List<ConsoleEventItem> = emptyList(),
 )
 
 /**
- * Central state & signaling coordinator for the Parent Android App.
- * Runs Cloud Broker WebSocket AND optional local Road-Trip Hotspot Direct TLS WS server seamlessly.
+ * Application-scoped state & signaling coordinator for the Parent Android App.
+ * Persists paired tablets across restarts, auto-reconnects Cloud Broker on network switches,
+ * and hosts the local Road-Trip / Home Wi-Fi Direct pinned-TLS server without dropping on rotation.
  */
-class ParentConsoleController(private val context: Context) {
+class ParentConsoleController private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val repo = IdentityRepository(context)
+    private val initialized = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(ParentUiState())
     val uiState: StateFlow<ParentUiState> = _uiState
@@ -83,6 +104,25 @@ class ParentConsoleController(private val context: Context) {
     private var identity: DeviceIdentityKeyPair? = null
     private var cloudClient: SignalingClient? = null
     private var hotspotServer: HotspotTlsServer? = null
+    private var cloudReconnectJob: Job? = null
+    private var cloudBackoffIdx = 0
+
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            scope.launch {
+                val cfg = repo.configFlow.first()
+                val ip = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty()
+                _uiState.update { it.copy(localHostIp = ip) }
+                if (cfg.hasRealCloudBroker && cloudClient?.isConnected() != true) {
+                    cloudBackoffIdx = 0
+                    connectCloud(cfg)
+                }
+            }
+        }
+    }
 
     val viewer = ParentWebRtcViewer(
         context = context,
@@ -93,25 +133,53 @@ class ParentConsoleController(private val context: Context) {
     )
 
     fun initialize() {
+        if (!initialized.compareAndSet(false, true)) {
+            refreshLocalNetworkInfo()
+            return
+        }
+        runCatching { connectivityManager.registerDefaultNetworkCallback(networkCallback) }
+
         scope.launch {
             val id = repo.getOrCreateIdentity()
             identity = id
             val cfg = repo.configFlow.first()
             val (_, sha) = repo.getOrCreateHotspotTlsPkcs12(cfg.householdId.ifBlank { "home" })
+
+            // Restore persisted paired tablets immediately so local/hotspot reconnect works after reboot
+            val persisted = repo.loadPairedDevices().associate { rec ->
+                rec.deviceId to ChildDeviceState(
+                    deviceId = rec.deviceId,
+                    deviceName = rec.deviceName,
+                    pubkeyB64 = rec.pubkeyB64,
+                    online = false,
+                    transportPath = if (cfg.hasRealCloudBroker) "cloud" else "hotspot_direct",
+                )
+            }
+
             _uiState.update {
                 it.copy(
                     parentDeviceId = id.deviceId,
                     config = cfg,
                     hotspotCertSha256 = sha,
+                    localHostIp = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty(),
+                    devices = persisted,
                 )
             }
-            if (cfg.brokerWss.startsWith("wss://") && cfg.householdId.isNotBlank()) {
+            if (cfg.hasRealCloudBroker && cfg.householdId.isNotBlank()) {
                 connectCloud(cfg)
             }
-            if (HotspotTlsServer.isAndroidHotspotInterfaceActive()) {
+            if (!cfg.hasRealCloudBroker || HotspotTlsServer.isAndroidHotspotInterfaceActive()) {
                 setHotspotHostEnabled(true)
             }
             regeneratePairingQr()
+        }
+    }
+
+    fun refreshLocalNetworkInfo() {
+        scope.launch {
+            val ip = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty()
+            _uiState.update { it.copy(localHostIp = ip) }
+            syncDevicesFromCloud()
         }
     }
 
@@ -120,7 +188,14 @@ class ParentConsoleController(private val context: Context) {
             repo.saveParentBrokerConfig(brokerWss, householdId, enrollmentToken, deviceName)
             val updated = repo.configFlow.first()
             _uiState.update { it.copy(config = updated) }
-            connectCloud(updated)
+            cloudReconnectJob?.cancel()
+            cloudBackoffIdx = 0
+            if (updated.hasRealCloudBroker) {
+                connectCloud(updated)
+            } else {
+                cloudClient?.disconnect()
+                _uiState.update { it.copy(cloudMode = ConnectionMode.DISCONNECTED) }
+            }
             regeneratePairingQr()
         }
     }
@@ -128,7 +203,7 @@ class ParentConsoleController(private val context: Context) {
     fun connectCloud(cfg: PairingConfig) {
         val id = identity ?: return
         cloudClient?.disconnect()
-        if (!cfg.brokerWss.startsWith("wss://") || cfg.householdId.isBlank()) return
+        if (!cfg.hasRealCloudBroker || cfg.householdId.isBlank()) return
 
         val client = SignalingClient(
             identity = id,
@@ -137,7 +212,9 @@ class ParentConsoleController(private val context: Context) {
             deviceName = cfg.deviceName,
             enrollmentTokenProvider = { cfg.pendingEnrollmentToken.takeIf { it.isNotBlank() && !cfg.enrolled } },
             onAuthenticated = { mode ->
+                cloudBackoffIdx = 0
                 _uiState.update { it.copy(cloudMode = mode) }
+                scope.launch { syncDevicesFromCloud() }
             },
             onEnrolled = {
                 scope.launch {
@@ -149,10 +226,54 @@ class ParentConsoleController(private val context: Context) {
             onEnvelope = { env -> handleIncomingEnvelope(env, viaHotspot = false) },
             onDisconnected = {
                 _uiState.update { it.copy(cloudMode = ConnectionMode.DISCONNECTED) }
+                scheduleCloudReconnect()
             },
         )
         cloudClient = client
         client.connectCloud(cfg.brokerWss)
+    }
+
+    private fun scheduleCloudReconnect() {
+        cloudReconnectJob?.cancel()
+        cloudReconnectJob = scope.launch {
+            val sec = BACKOFF_SECONDS[cloudBackoffIdx.coerceAtMost(BACKOFF_SECONDS.lastIndex)]
+            cloudBackoffIdx = (cloudBackoffIdx + 1).coerceAtMost(BACKOFF_SECONDS.lastIndex)
+            delay(sec * 1000L + Random.nextLong(0, 800))
+            val cfg = repo.configFlow.first()
+            if (cfg.hasRealCloudBroker && cloudClient?.isConnected() != true) {
+                connectCloud(cfg)
+            }
+        }
+    }
+
+    private suspend fun syncDevicesFromCloud() {
+        val cfg = _uiState.value.config
+        if (!cfg.hasRealCloudBroker) return
+        val remoteDevices = cloudClient?.fetchDevices(cfg.brokerWss).orEmpty()
+            .filter { it.role == ProtocolConstants.ROLE_AGENT }
+        if (remoteDevices.isEmpty()) return
+
+        remoteDevices.forEach { d ->
+            repo.upsertPairedDevice(PairedDeviceRecord(d.deviceId, d.deviceName, d.pubkeyB64))
+        }
+        _uiState.update { st ->
+            val next = st.devices.toMutableMap()
+            val hotspotConnected = hotspotServer?.connectedAgentIds().orEmpty()
+            for (d in remoteDevices) {
+                val viaHotspot = hotspotConnected.contains(d.deviceId)
+                val existing = next[d.deviceId]
+                next[d.deviceId] = ChildDeviceState(
+                    deviceId = d.deviceId,
+                    deviceName = d.deviceName.ifBlank { existing?.deviceName ?: "Tablet ${d.deviceId.take(6)}" },
+                    pubkeyB64 = d.pubkeyB64.ifBlank { existing?.pubkeyB64.orEmpty() },
+                    online = d.online || viaHotspot,
+                    transportPath = if (viaHotspot) "hotspot_direct" else (d.lastTelemetry?.networkMode ?: "cloud"),
+                    telemetry = d.lastTelemetry ?: existing?.telemetry,
+                    lastSeenMs = maxOf(d.lastSeenAt, existing?.lastSeenMs ?: 0L),
+                )
+            }
+            st.copy(devices = next)
+        }
     }
 
     fun setHotspotHostEnabled(enabled: Boolean) {
@@ -179,6 +300,9 @@ class ParentConsoleController(private val context: Context) {
                     _uiState.value.devices.mapValues { it.value.pubkeyB64 }.filterValues { it.isNotBlank() }
                 },
                 onAgentEnrolled = { devId, devName, pub ->
+                    scope.launch {
+                        repo.upsertPairedDevice(PairedDeviceRecord(devId, devName, pub))
+                    }
                     _uiState.update { st ->
                         val next = st.devices.toMutableMap()
                         next[devId] = ChildDeviceState(
@@ -191,7 +315,7 @@ class ParentConsoleController(private val context: Context) {
                         )
                         st.copy(devices = next)
                     }
-                    appendEvent(devId, "enrollment", "Enrolled $devName via Hotspot Direct Mode")
+                    appendEvent(devId, "enrollment", "Enrolled $devName via Direct Pinned-TLS Mode")
                 },
                 onAgentConnected = { devId ->
                     _uiState.update { st ->
@@ -215,7 +339,13 @@ class ParentConsoleController(private val context: Context) {
                 hotspotServer = srv
                 HotspotHostService.start(context)
             }
-            _uiState.update { it.copy(hotspotServerRunning = started, hotspotCertSha256 = sha) }
+            _uiState.update {
+                it.copy(
+                    hotspotServerRunning = started,
+                    hotspotCertSha256 = sha,
+                    localHostIp = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty(),
+                )
+            }
         }
     }
 
@@ -227,14 +357,14 @@ class ParentConsoleController(private val context: Context) {
             val (_, sha) = repo.getOrCreateHotspotTlsPkcs12(hh)
             val localSecret = repo.getOrCreateHotspotEnrollSecret()
 
-            // Prefer Cloud Broker single-use enrollment token if online, else offline Hotspot HMAC token
-            val cloudToken = if (cfg.brokerWss.startsWith("wss://")) {
+            val cloudToken = if (cfg.hasRealCloudBroker) {
                 cloudClient?.requestCloudEnrollmentToken(cfg.brokerWss)?.enrollmentToken
             } else {
                 null
             }
             val token = cloudToken ?: PairingCrypto.createEnrollmentToken(localSecret, hh, ttlSec = 600)
-            val brokerUrl = cfg.brokerWss.ifBlank { "wss://kc.example.com/ws" }
+            val brokerUrl = if (cfg.hasRealCloudBroker) cfg.brokerWss else ""
+            val localIp = HotspotTlsServer.findLocalRfc1918Ipv4()
 
             val qrPayload = PairingQrPayload(
                 v = ProtocolConstants.VERSION,
@@ -244,9 +374,16 @@ class ParentConsoleController(private val context: Context) {
                 parentPubkey = id.publicKeyBase64,
                 hotspotCertSha256 = sha,
                 hotspotPort = cfg.hotspotPort,
+                localHost = localIp,
             )
             val encoded = QrPairingCodec.encode(qrPayload)
-            _uiState.update { it.copy(pairingQrString = encoded, hotspotCertSha256 = sha) }
+            _uiState.update {
+                it.copy(
+                    pairingQrString = encoded,
+                    hotspotCertSha256 = sha,
+                    localHostIp = localIp.orEmpty(),
+                )
+            }
         }
     }
 
@@ -255,7 +392,7 @@ class ParentConsoleController(private val context: Context) {
             val device = _uiState.value.devices[deviceId]
             val hotspotOnly = device?.transportPath == "hotspot_direct" ||
                 hotspotServer?.connectedAgentIds()?.contains(deviceId) == true
-            val turnCreds = if (!hotspotOnly && _uiState.value.config.brokerWss.startsWith("wss://")) {
+            val turnCreds = if (!hotspotOnly && _uiState.value.config.hasRealCloudBroker) {
                 cloudClient?.fetchTurnCredentials(_uiState.value.config.brokerWss)
             } else {
                 null
@@ -293,16 +430,39 @@ class ParentConsoleController(private val context: Context) {
     fun requestSnapshot(targetDeviceId: String) {
         val req = SnapshotRequestPayload(requestId = UUID.randomUUID().toString(), maxWidth = 960, quality = 75)
         sendEnvelope(targetDeviceId, ProtocolConstants.TYPE_SNAPSHOT_REQUEST, req)
-        _uiState.update { it.copy(lastSnapshotInfo = "Requested snapshot from $targetDeviceId…") }
+        val devName = _uiState.value.devices[targetDeviceId]?.deviceName ?: targetDeviceId.take(8)
+        _uiState.update { it.copy(lastSnapshotInfo = "Capturing snapshot from $devName…") }
+    }
+
+    fun dismissSnapshotPreview() {
+        _uiState.update { it.copy(snapshotPreview = null) }
+    }
+
+    fun renameDevice(deviceId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isBlank()) return
+        scope.launch { repo.renamePairedDevice(deviceId, clean) }
+        _uiState.update { st ->
+            val next = st.devices.toMutableMap()
+            next[deviceId]?.let { next[deviceId] = it.copy(deviceName = clean) }
+            st.copy(devices = next)
+        }
     }
 
     fun revokeLocalDevice(deviceId: String) {
+        scope.launch {
+            repo.removePairedDevice(deviceId)
+            val cfg = _uiState.value.config
+            if (cfg.hasRealCloudBroker) {
+                cloudClient?.revokeDeviceOnBroker(cfg.brokerWss, deviceId)
+            }
+        }
         _uiState.update { st ->
             val next = st.devices.toMutableMap()
             next.remove(deviceId)
             st.copy(devices = next)
         }
-        appendEvent(deviceId, "revoked", "Removed device $deviceId from parent console")
+        appendEvent(deviceId, "revoked", "Revoked device $deviceId from parent console")
     }
 
     fun dismissTamperBanner() {
@@ -361,16 +521,25 @@ class ParentConsoleController(private val context: Context) {
                 if (!resp.error.isNullOrBlank()) {
                     _uiState.update { it.copy(lastSnapshotInfo = "Snapshot error: ${resp.error}") }
                 } else if (resp.base64Data.isNotBlank()) {
-                    val savedPath = saveWebpToGallery(env.from, resp.base64Data)
-                    _uiState.update { it.copy(lastSnapshotInfo = savedPath ?: "Snapshot received (${resp.width}×${resp.height})") }
+                    val bytes = runCatching { Base64.getDecoder().decode(resp.base64Data) }.getOrNull() ?: return
+                    val savedPath = saveWebpToGallery(env.from, bytes)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val devName = _uiState.value.devices[env.from]?.deviceName ?: env.from.take(8)
+                    _uiState.update {
+                        it.copy(
+                            lastSnapshotInfo = savedPath ?: "Snapshot received (${resp.width}×${resp.height})",
+                            snapshotPreview = bmp?.let { b ->
+                                SnapshotPreview(devName, b, resp.width, resp.height, savedPath)
+                            },
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun saveWebpToGallery(deviceId: String, base64Data: String): String? {
+    private fun saveWebpToGallery(deviceId: String, bytes: ByteArray): String? {
         return runCatching {
-            val bytes = Base64.getDecoder().decode(base64Data)
             val filename = "KinConsole_${deviceId.take(6)}_${System.currentTimeMillis()}.webp"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
@@ -380,7 +549,7 @@ class ParentConsoleController(private val context: Context) {
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return null
             context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-            "Saved snapshot to Pictures/KinConsole/$filename"
+            "Pictures/KinConsole/$filename"
         }.getOrNull()
     }
 
@@ -394,5 +563,16 @@ class ParentConsoleController(private val context: Context) {
             isTamper = isTamper,
         )
         _uiState.update { it.copy(events = (listOf(item) + it.events).take(100)) }
+    }
+
+    companion object {
+        private val BACKOFF_SECONDS = longArrayOf(2, 5, 15, 30, 60)
+        @Volatile private var instance: ParentConsoleController? = null
+
+        fun getInstance(context: Context): ParentConsoleController {
+            return instance ?: synchronized(this) {
+                instance ?: ParentConsoleController(context.applicationContext).also { instance = it }
+            }
+        }
     }
 }

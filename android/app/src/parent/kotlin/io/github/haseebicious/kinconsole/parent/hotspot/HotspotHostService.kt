@@ -29,7 +29,11 @@ class HotspotHostService : Service() {
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            runCatching {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            }.onFailure {
+                startForeground(NOTIF_ID, notif)
+            }
         } else {
             startForeground(NOTIF_ID, notif)
         }

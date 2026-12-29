@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,16 +16,32 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -32,6 +49,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,27 +66,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import io.github.haseebicious.kinconsole.parent.ChildDeviceState
 import io.github.haseebicious.kinconsole.parent.ParentConsoleController
 import io.github.haseebicious.kinconsole.parent.ParentUiState
+import io.github.haseebicious.kinconsole.parent.SnapshotPreview
 import io.github.haseebicious.kinconsole.protocol.AlertPayload
 import io.github.haseebicious.kinconsole.shared.theme.KinConsoleTheme
 import io.github.haseebicious.kinconsole.shared.webrtc.WebRtcCore
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class ParentMainActivity : ComponentActivity() {
     private lateinit var controller: ParentConsoleController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = ParentConsoleController(applicationContext).also { it.initialize() }
+        // Process-scoped singleton prevents rotation/recreation from tearing down Hotspot Host or WebSockets
+        controller = ParentConsoleController.getInstance(applicationContext).also { it.initialize() }
         setContent {
             KinConsoleTheme {
                 ParentConsoleApp(controller = controller)
@@ -76,16 +102,16 @@ class ParentMainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        controller.stopLiveView()
-        super.onDestroy()
+    override fun onResume() {
+        super.onResume()
+        controller.refreshLocalNetworkInfo()
     }
 }
 
-private enum class ParentTab(val label: String) {
-    FLEET("Fleet"),
-    ALERTS("Alerts"),
-    SETTINGS("Pairing & Host"),
+private enum class ParentTab(val label: String, val icon: ImageVector) {
+    FLEET("Fleet", Icons.Rounded.Devices),
+    ALERTS("Alerts", Icons.Rounded.NotificationsActive),
+    SETTINGS("Pairing & Host", Icons.Rounded.QrCode2),
 }
 
 @Composable
@@ -93,6 +119,39 @@ private fun ParentConsoleApp(controller: ParentConsoleController) {
     val state by controller.uiState.collectAsState()
     var activeTab by remember { mutableStateOf(ParentTab.FLEET) }
     var viewingDeviceId by remember { mutableStateOf<String?>(null) }
+    var renamingDevice by remember { mutableStateOf<ChildDeviceState?>(null) }
+
+    state.snapshotPreview?.let { snap ->
+        SnapshotPreviewModal(
+            snapshot = snap,
+            onDismiss = { controller.dismissSnapshotPreview() },
+        )
+    }
+
+    renamingDevice?.let { dev ->
+        var draft by remember(dev.deviceId) { mutableStateOf(dev.deviceName) }
+        AlertDialog(
+            onDismissRequest = { renamingDevice = null },
+            title = { Text("Rename Tablet") },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    label = { Text("Device Name") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    controller.renameDevice(dev.deviceId, draft)
+                    renamingDevice = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingDevice = null }) { Text("Cancel") }
+            },
+        )
+    }
 
     if (viewingDeviceId != null) {
         LiveViewerScreen(
@@ -114,7 +173,7 @@ private fun ParentConsoleApp(controller: ParentConsoleController) {
                     NavigationBarItem(
                         selected = activeTab == tab,
                         onClick = { activeTab = tab },
-                        icon = {},
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
                         label = { Text(tab.label) },
                     )
                 }
@@ -145,6 +204,7 @@ private fun ParentConsoleApp(controller: ParentConsoleController) {
             when (activeTab) {
                 ParentTab.FLEET -> FleetHomeScreen(
                     state = state,
+                    onRefresh = { controller.refreshLocalNetworkInfo() },
                     onWatch = { devId ->
                         viewingDeviceId = devId
                         controller.startLiveView(devId)
@@ -152,6 +212,10 @@ private fun ParentConsoleApp(controller: ParentConsoleController) {
                     onSnapshot = { controller.requestSnapshot(it) },
                     onQuickPause = { controller.sendCommand(it, "pause_media") },
                     onQuickLock = { controller.sendCommand(it, "lock_screen") },
+                    onDismissAlert = { controller.sendCommand(it, "dismiss_alert") },
+                    onOpenSetupUi = { controller.sendCommand(it, "show_settings_ui") },
+                    onPing = { controller.sendCommand(it, "ping") },
+                    onRename = { renamingDevice = it },
                 )
                 ParentTab.ALERTS -> AlertComposerScreen(state = state, controller = controller)
                 ParentTab.SETTINGS -> SettingsProvisioningScreen(state = state, controller = controller)
@@ -161,12 +225,62 @@ private fun ParentConsoleApp(controller: ParentConsoleController) {
 }
 
 @Composable
+private fun SnapshotPreviewModal(
+    snapshot: SnapshotPreview,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = MaterialTheme.shapes.large, tonalElevation = 6.dp) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Snapshot — ${snapshot.deviceName}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close")
+                    }
+                }
+                Image(
+                    bitmap = snapshot.bitmap.asImageBitmap(),
+                    contentDescription = "Child screen snapshot",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .background(Color.Black, RoundedCornerShape(8.dp)),
+                )
+                Text(
+                    buildString {
+                        append("${snapshot.width}×${snapshot.height}")
+                        if (!snapshot.savedPath.isNullOrBlank()) {
+                            append(" · Saved to ${snapshot.savedPath}")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FleetHomeScreen(
     state: ParentUiState,
+    onRefresh: () -> Unit,
     onWatch: (String) -> Unit,
     onSnapshot: (String) -> Unit,
     onQuickPause: (String) -> Unit,
     onQuickLock: (String) -> Unit,
+    onDismissAlert: (String) -> Unit,
+    onOpenSetupUi: (String) -> Unit,
+    onPing: (String) -> Unit,
+    onRename: (ChildDeviceState) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -175,15 +289,33 @@ private fun FleetHomeScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("KinConsole Parent", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("KinConsole Parent", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            IconButton(onClick = onRefresh) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatusPill("Cloud: ${state.cloudMode.name}", if (state.cloudMode.name == "CLOUD") Color(0xFF22C55E) else Color(0xFFF59E0B))
+            if (state.config.hasRealCloudBroker) {
+                StatusPill(
+                    "Cloud: ${state.cloudMode.name}",
+                    if (state.cloudMode.name == "CLOUD") Color(0xFF22C55E) else Color(0xFFF59E0B),
+                )
+            }
             StatusPill(
-                if (state.hotspotServerRunning) "Hotspot Host: ON" else "Hotspot Host: OFF",
+                if (state.hotspotServerRunning) {
+                    if (state.localHostIp.isNotBlank()) "Direct Host: ${state.localHostIp}" else "Direct Host: ON"
+                } else {
+                    "Direct Host: OFF"
+                },
                 if (state.hotspotServerRunning) Color(0xFF4F8CFF) else Color(0xFF64748B),
             )
         }
-        state.lastAckBanner?.let { Text(it, color = Color(0xFF22C55E), style = MaterialTheme.typography.bodySmall) }
+        state.lastAckBanner?.let { Text("✓ $it", color = Color(0xFF22C55E), style = MaterialTheme.typography.bodySmall) }
         state.lastSnapshotInfo?.let { Text(it, color = Color(0xFF93C5FD), style = MaterialTheme.typography.bodySmall) }
 
         if (state.devices.isEmpty()) {
@@ -191,26 +323,31 @@ private fun FleetHomeScreen(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("No paired tablets yet", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Open the Pairing & Host tab to show the KC1: QR code and scan it from KinConsole Agent on your child's tablet.",
+                        "Open the Pairing & Host tab to show the KC1: QR code and scan it from KinConsole Agent on your child's tablet. Works directly on Home Wi-Fi or Phone Hotspot — no cloud server required.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         } else {
-            state.devices.values.forEach { dev ->
+            state.devices.values.sortedByDescending { it.online }.forEach { dev ->
                 DeviceFleetCard(
                     device = dev,
                     onWatch = { onWatch(dev.deviceId) },
                     onSnapshot = { onSnapshot(dev.deviceId) },
                     onPause = { onQuickPause(dev.deviceId) },
                     onLock = { onQuickLock(dev.deviceId) },
+                    onDismissAlert = { onDismissAlert(dev.deviceId) },
+                    onOpenSetupUi = { onOpenSetupUi(dev.deviceId) },
+                    onPing = { onPing(dev.deviceId) },
+                    onRename = { onRename(dev) },
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceFleetCard(
     device: ChildDeviceState,
@@ -218,6 +355,10 @@ private fun DeviceFleetCard(
     onSnapshot: () -> Unit,
     onPause: () -> Unit,
     onLock: () -> Unit,
+    onDismissAlert: () -> Unit,
+    onOpenSetupUi: () -> Unit,
+    onPing: () -> Unit,
+    onRename: () -> Unit,
 ) {
     val t = device.telemetry
     Card(
@@ -230,15 +371,20 @@ private fun DeviceFleetCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(device.deviceName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(device.deviceName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onRename, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "Rename", modifier = Modifier.size(16.dp))
+                    }
+                }
                 StatusPill(
                     if (device.online) "Online" else "Offline",
                     if (device.online) Color(0xFF22C55E) else Color(0xFF64748B),
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 StatusPill(
-                    if (device.transportPath == "hotspot_direct") "Hotspot Direct" else "Cloud",
+                    if (device.transportPath == "hotspot_direct") "Direct TLS" else "Cloud",
                     Color(0xFF4F8CFF),
                 )
                 val shiz = t?.shizukuState ?: "unknown"
@@ -249,6 +395,9 @@ private fun DeviceFleetCard(
                 if (t != null && !t.deviceAdminActive) {
                     StatusPill("Admin Off", Color(0xFFEF4444))
                 }
+                if (t != null && !t.overlayGranted) {
+                    StatusPill("Overlay Off", Color(0xFFF59E0B))
+                }
             }
             if (t != null) {
                 Text(
@@ -258,21 +407,43 @@ private fun DeviceFleetCard(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onWatch, modifier = Modifier.weight(1f)) { Text("Watch Live") }
-                OutlinedButton(onClick = onSnapshot) { Text("Snapshot") }
+                Button(onClick = onWatch, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Watch Live")
+                }
+                OutlinedButton(onClick = onSnapshot) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Snapshot")
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onPause, modifier = Modifier.weight(1f)) { Text("Pause Media") }
+                OutlinedButton(onClick = onPause, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Pause")
+                }
                 OutlinedButton(
                     onClick = onLock,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
-                ) { Text("Lock Screen") }
+                ) {
+                    Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Lock")
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AssistChip(onClick = onPing, label = { Text("Refresh Status") })
+                AssistChip(onClick = onDismissAlert, label = { Text("Clear Alert") })
+                AssistChip(onClick = onOpenSetupUi, label = { Text("Open Tablet Setup") })
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LiveViewerScreen(
     controller: ParentConsoleController,
@@ -283,10 +454,17 @@ private fun LiveViewerScreen(
     val stats by controller.viewer.stats.collectAsState()
     var selectedHeight by remember { mutableIntStateOf(720) }
     var selectedFps by remember { mutableIntStateOf(15) }
+    var selectedCodec by remember { mutableStateOf("H265") }
     var volumePct by remember { mutableFloatStateOf(40f) }
+    var showControls by remember { mutableStateOf(true) }
 
     Column(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clickable { showControls = !showControls },
+        ) {
             var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
             DisposableEffect(Unit) {
                 onDispose {
@@ -298,6 +476,7 @@ private fun LiveViewerScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     SurfaceViewRenderer(ctx).apply {
+                        keepScreenOn = true
                         init(WebRtcCore.getEglBase().eglBaseContext, null)
                         setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                         setEnableHardwareScaler(true)
@@ -332,50 +511,76 @@ private fun LiveViewerScreen(
                     color = Color(0xFFFECACA),
                     modifier = Modifier
                         .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
                         .background(Color(0xE67F1D1D), RoundedCornerShape(10.dp))
-                        .padding(12.dp),
+                        .padding(14.dp),
                 )
             }
         }
 
-        // Quick-Action & Quality Drawer
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(device?.deviceName ?: deviceId, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                listOf(540, 720, 900).forEach { h ->
-                    OutlinedButton(onClick = {
-                        selectedHeight = h
-                        controller.startLiveView(deviceId, maxHeight = h, maxFps = selectedFps)
-                    }) { Text("${h}p") }
+        if (showControls) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(device?.deviceName ?: deviceId, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("Tap video for fullscreen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { controller.requestSnapshot(deviceId) }) { Text("Snapshot") }
-                OutlinedButton(onClick = {
-                    controller.sendAlert(
-                        deviceId,
-                        AlertPayload(tier = "soft_banner", title = "Wrap up in 2 min", body = "2 minutes left.", durationSec = 120, ttsText = "2 minutes left"),
-                    )
-                }) { Text("2m Banner") }
-                OutlinedButton(onClick = {
-                    controller.sendAlert(
-                        deviceId,
-                        AlertPayload(tier = "hard_modal", title = "Pause now", body = "Please pause and check in.", durationSec = 60, ttsText = "Please pause now", soundProfile = "urgent"),
-                    )
-                }) { Text("Hard Modal") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Vol ${volumePct.toInt()}%", style = MaterialTheme.typography.labelSmall)
-                Slider(value = volumePct, onValueChange = { volumePct = it }, valueRange = 0f..100f, modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = { controller.sendCommand(deviceId, "set_volume", mapOf("percent" to volumePct.toInt().toString())) }) { Text("Set") }
-                OutlinedButton(onClick = { controller.sendCommand(deviceId, "pause_media") }) { Text("Pause") }
-                OutlinedButton(onClick = { controller.sendCommand(deviceId, "lock_screen") }) { Text("Lock") }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(540, 720, 900).forEach { h ->
+                        AssistChip(
+                            onClick = {
+                                selectedHeight = h
+                                controller.startLiveView(deviceId, maxHeight = h, maxFps = selectedFps, preferredCodec = selectedCodec)
+                            },
+                            label = { Text(if (selectedHeight == h) "✓ ${h}p" else "${h}p") },
+                        )
+                    }
+                    listOf(10, 15, 20).forEach { fps ->
+                        AssistChip(
+                            onClick = {
+                                selectedFps = fps
+                                controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = fps, preferredCodec = selectedCodec)
+                            },
+                            label = { Text(if (selectedFps == fps) "✓ ${fps}fps" else "${fps}fps") },
+                        )
+                    }
+                    listOf("H265", "H264").forEach { codec ->
+                        AssistChip(
+                            onClick = {
+                                selectedCodec = codec
+                                controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = selectedFps, preferredCodec = codec)
+                            },
+                            label = { Text(if (selectedCodec == codec) "✓ $codec" else codec) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { controller.requestSnapshot(deviceId) }) { Text("Snapshot") }
+                    OutlinedButton(onClick = {
+                        controller.sendAlert(
+                            deviceId,
+                            AlertPayload(tier = "soft_banner", title = "Wrap up in 2 min", body = "2 minutes left.", durationSec = 120, ttsText = "2 minutes left"),
+                        )
+                    }) { Text("2m Banner") }
+                    OutlinedButton(onClick = {
+                        controller.sendAlert(
+                            deviceId,
+                            AlertPayload(tier = "hard_modal", title = "Pause now", body = "Please pause and check in.", durationSec = 60, ttsText = "Please pause now", soundProfile = "urgent"),
+                        )
+                    }) { Text("Hard Modal") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Vol ${volumePct.toInt()}%", style = MaterialTheme.typography.labelSmall)
+                    Slider(value = volumePct, onValueChange = { volumePct = it }, valueRange = 0f..100f, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "set_volume", mapOf("percent" to volumePct.toInt().toString())) }) { Text("Set") }
+                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "pause_media") }) { Text("Pause") }
+                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "lock_screen") }) { Text("Lock") }
+                }
             }
         }
     }
@@ -443,23 +648,29 @@ private fun AlertComposerScreen(state: ParentUiState, controller: ParentConsoleC
             Switch(checked = speakTts, onCheckedChange = { speakTts = it })
         }
 
-        Button(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                controller.sendAlert(
-                    targetId,
-                    AlertPayload(
-                        tier = if (isHardModal) "hard_modal" else "soft_banner",
-                        title = title,
-                        body = body,
-                        durationSec = durationSec.toIntOrNull()?.coerceIn(10, 3600) ?: 60,
-                        ttsText = if (speakTts) "$title. $body" else null,
-                        requireAck = true,
-                        soundProfile = if (isHardModal) "urgent" else "chime",
-                    ),
-                )
-            },
-        ) { Text("Send Alert") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    controller.sendAlert(
+                        targetId,
+                        AlertPayload(
+                            tier = if (isHardModal) "hard_modal" else "soft_banner",
+                            title = title,
+                            body = body,
+                            durationSec = durationSec.toIntOrNull()?.coerceIn(10, 3600) ?: 60,
+                            ttsText = if (speakTts) "$title. $body" else null,
+                            requireAck = true,
+                            soundProfile = if (isHardModal) "urgent" else "chime",
+                        ),
+                    )
+                },
+            ) { Text("Send Alert") }
+
+            OutlinedButton(
+                onClick = { controller.sendCommand(targetId, "dismiss_alert") },
+            ) { Text("Clear") }
+        }
 
         state.lastAckBanner?.let {
             Text("✓ $it", color = Color(0xFF22C55E), fontWeight = FontWeight.SemiBold)
@@ -470,12 +681,13 @@ private fun AlertComposerScreen(state: ParentUiState, controller: ParentConsoleC
 @Composable
 private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentConsoleController) {
     val clipboard = LocalClipboardManager.current
-    var brokerWss by remember(state.config.brokerWss) { mutableStateOf(state.config.brokerWss.ifBlank { "wss://kc.example.com/ws" }) }
+    var brokerWss by remember(state.config.brokerWss) { mutableStateOf(if (state.config.hasRealCloudBroker) state.config.brokerWss else "") }
     var householdId by remember(state.config.householdId) { mutableStateOf(state.config.householdId.ifBlank { "home-default" }) }
     var enrollToken by remember { mutableStateOf("") }
     var deviceName by remember(state.config.deviceName) { mutableStateOf(state.config.deviceName) }
 
     val qrBitmap = remember(state.pairingQrString) { QrCodeBitmap.generate(state.pairingQrString, 560) }
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     Column(
         modifier = Modifier
@@ -487,7 +699,7 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
         Text("Settings & Offline QR Provisioning", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text("Parent Device ID: ${state.parentDeviceId}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-        // Road-Trip Hotspot Direct Mode Host
+        // Local Wi-Fi & Road-Trip Hotspot Direct Mode Host (Zero Cloud Server Required)
         Card(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -495,9 +707,13 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Enable Road-Trip Hotspot Host", fontWeight = FontWeight.SemiBold)
+                    Text("Local Wi-Fi & Hotspot Direct Host", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Runs pinned-TLS WS server on 0.0.0.0:8443 for zero-signal P2P check-ins.",
+                        if (state.localHostIp.isNotBlank()) {
+                            "Listening on wss://${state.localHostIp}:8443 — works on Home Wi-Fi & Phone Hotspot with no cloud server."
+                        } else {
+                            "Runs local pinned-TLS server on port 8443 for Home Wi-Fi & Road-Trip Hotspot (no cloud server needed)."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -525,12 +741,12 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
                     )
                 }
                 Text(
-                    "Hotspot Cert SHA-256: ${state.hotspotCertSha256.take(24)}…",
+                    "Cert Pin: ${state.hotspotCertSha256.take(20)}… · IP: ${state.localHostIp.ifBlank { "Hotspot Gateway" }}",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { controller.regeneratePairingQr() }) { Text("New QR Token") }
+                    Button(onClick = { controller.regeneratePairingQr() }) { Text("Refresh IP & QR") }
                     OutlinedButton(onClick = {
                         clipboard.setText(AnnotatedString(state.pairingQrString))
                     }) { Text("Copy KC1: Code") }
@@ -538,18 +754,28 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
             }
         }
 
-        // Cloud Broker Setup
+        // Optional Cloud Broker Setup
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("OCI Cloud Signaling Broker", fontWeight = FontWeight.SemiBold)
-                OutlinedTextField(value = brokerWss, onValueChange = { brokerWss = it }, label = { Text("Broker WSS URL") }, modifier = Modifier.fillMaxWidth())
+                Text("Optional: Remote Cloud Server (OCI Broker)", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Leave blank if you only use Home Wi-Fi or Phone Hotspot. Only needed to view tablets from work/4G/5G or a PC browser.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = brokerWss,
+                    onValueChange = { brokerWss = it },
+                    label = { Text("Broker WSS URL (optional, e.g. wss://kc.yourdomain.com/ws)") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 OutlinedTextField(value = householdId, onValueChange = { householdId = it }, label = { Text("Household ID") }, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = deviceName, onValueChange = { deviceName = it }, label = { Text("Parent Device Name") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = enrollToken, onValueChange = { enrollToken = it }, label = { Text("Initial Enrollment Token (first setup)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = enrollToken, onValueChange = { enrollToken = it }, label = { Text("Initial Enrollment Token (first cloud setup)") }, modifier = Modifier.fillMaxWidth())
                 Button(onClick = {
                     controller.saveCloudBrokerConfig(brokerWss, householdId, enrollToken, deviceName)
                     enrollToken = ""
-                }) { Text("Save & Connect Cloud") }
+                }) { Text("Save Settings") }
             }
         }
 
@@ -557,7 +783,7 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
         if (state.devices.isNotEmpty()) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Paired Devices", fontWeight = FontWeight.SemiBold)
+                    Text("Paired Devices (Persisted)", fontWeight = FontWeight.SemiBold)
                     state.devices.values.forEach { d ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -583,7 +809,7 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
                 } else {
                     state.events.take(25).forEach { ev ->
                         Text(
-                            "[${ev.type}] ${ev.summary}",
+                            "${timeFmt.format(Date(ev.ts))} [${ev.type}] ${ev.summary}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (ev.isTamper) Color(0xFFFCA5A5) else MaterialTheme.colorScheme.onSurfaceVariant,
                         )

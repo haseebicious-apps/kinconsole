@@ -24,6 +24,8 @@ import org.webrtc.SessionDescription
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ViewerStreamStats(
     val codec: String = "—",
@@ -37,9 +39,10 @@ data class ViewerStreamStats(
 /**
  * Parent-side WebRTC live screen receiver:
  *  - Negotiates H.265 preferred / H.264 fallback via RtpTransceiver.setCodecPreferences.
+ *  - Buffers remote ICE candidates until setRemoteDescription(answer) succeeds.
+ *  - Detects 12-second answer timeout with an actionable error instead of hanging.
  *  - Polls live RTCStatsReport for HUD pill (codec / resolution / FPS / kbps / ICE route).
- *  - Sends 5s heartbeats so the Agent's 15s idle watchdog stays alive while viewing and
- *    tears down immediately when the Parent closes the viewer.
+ *  - Sends 5s heartbeats so the Agent's 15s idle watchdog stays alive while viewing.
  */
 class ParentWebRtcViewer(
     private val context: Context,
@@ -56,8 +59,11 @@ class ParentWebRtcViewer(
     private var sink: VideoSink? = null
     private var heartbeatJob: Job? = null
     private var statsJob: Job? = null
+    private var answerTimeoutJob: Job? = null
     private var prevBytes = 0L
     private var prevTimestampUs = 0.0
+    private val remoteDescReady = AtomicBoolean(false)
+    private val pendingIce = ConcurrentLinkedQueue<IceCandidate>()
 
     fun attachSink(videoSink: VideoSink?) {
         sink?.let { old -> remoteTrack?.removeSink(old) }
@@ -78,6 +84,8 @@ class ParentWebRtcViewer(
         val sessionId = UUID.randomUUID().toString()
         activeDeviceId = deviceId
         activeSessionId = sessionId
+        remoteDescReady.set(false)
+        pendingIce.clear()
         _stats.value = ViewerStreamStats(resolution = "negotiating…")
 
         val factory = WebRtcCore.getPeerConnectionFactory(context)
@@ -108,8 +116,13 @@ class ParentWebRtcViewer(
                     sink?.let { track.addSink(it) }
                 }
 
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    if (state == PeerConnection.IceConnectionState.FAILED) {
+                        _stats.value = _stats.value.copy(error = "WebRTC ICE connection failed — check network or TURN server")
+                    }
+                }
+
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) = Unit
-                override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) = Unit
                 override fun onIceConnectionReceivingChange(b: Boolean) = Unit
                 override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) = Unit
                 override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) = Unit
@@ -171,11 +184,18 @@ class ParentWebRtcViewer(
         val pc = peerConnection ?: return
         when (payload.kind) {
             "answer" -> {
+                answerTimeoutJob?.cancel()
                 val sdp = payload.sdp ?: return
                 pc.setRemoteDescription(
                     object : SdpObserver {
                         override fun onCreateSuccess(p0: SessionDescription?) = Unit
-                        override fun onSetSuccess() = Unit
+                        override fun onSetSuccess() {
+                            remoteDescReady.set(true)
+                            while (true) {
+                                val cand = pendingIce.poll() ?: break
+                                pc.addIceCandidate(cand)
+                            }
+                        }
                         override fun onCreateFailure(p0: String?) = Unit
                         override fun onSetFailure(err: String?) {
                             _stats.value = _stats.value.copy(error = err)
@@ -185,10 +205,16 @@ class ParentWebRtcViewer(
                 )
             }
             "ice" -> {
-                val cand = payload.candidate ?: return
-                pc.addIceCandidate(IceCandidate(payload.sdpMid ?: "0", payload.sdpMLineIndex ?: 0, cand))
+                val candStr = payload.candidate ?: return
+                val cand = IceCandidate(payload.sdpMid ?: "0", payload.sdpMLineIndex ?: 0, candStr)
+                if (remoteDescReady.get()) {
+                    pc.addIceCandidate(cand)
+                } else {
+                    pendingIce.add(cand)
+                }
             }
             "error" -> {
+                answerTimeoutJob?.cancel()
                 _stats.value = _stats.value.copy(error = payload.error ?: "Agent stream error")
                 stopWatching(notifyAgent = false)
             }
@@ -197,6 +223,15 @@ class ParentWebRtcViewer(
     }
 
     private fun startLoops(deviceId: String, sessionId: String) {
+        answerTimeoutJob?.cancel()
+        answerTimeoutJob = scope.launch(Dispatchers.Default) {
+            delay(12_000L)
+            if (activeSessionId == sessionId && !remoteDescReady.get()) {
+                _stats.value = _stats.value.copy(
+                    error = "No response from tablet after 12s — verify tablet is online and kirizuku is running",
+                )
+            }
+        }
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.Default) {
             while (isActive && activeSessionId == sessionId) {
@@ -265,14 +300,14 @@ class ParentWebRtcViewer(
                 }
             }
 
-            val res = if (width > 0 && height > 0) "${width}×${height}" else "connecting"
-            _stats.value = ViewerStreamStats(
+            val res = if (width > 0 && height > 0) "${width}×${height}" else _stats.value.resolution
+            _stats.value = _stats.value.copy(
                 codec = codec,
                 resolution = res,
                 fps = fps,
                 bitrateKbps = kbps,
                 iceRoute = iceRoute,
-                error = null,
+                error = if (width > 0) null else _stats.value.error,
             )
         }
     }
@@ -281,10 +316,13 @@ class ParentWebRtcViewer(
     fun stopWatching(notifyAgent: Boolean) {
         val dev = activeDeviceId
         val sess = activeSessionId
+        answerTimeoutJob?.cancel()
         heartbeatJob?.cancel()
         statsJob?.cancel()
         activeDeviceId = null
         activeSessionId = null
+        remoteDescReady.set(false)
+        pendingIce.clear()
         prevBytes = 0L
         prevTimestampUs = 0.0
 

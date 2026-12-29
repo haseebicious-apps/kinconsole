@@ -34,12 +34,16 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import io.github.haseebicious.kinconsole.protocol.QrPairingCodec
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 100% offline CameraX + ZXing QR code scanner (zero ML Kit / zero Play Services).
@@ -56,6 +60,8 @@ fun QrScannerDialog(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
         )
     }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCameraPermission = granted
     }
@@ -67,8 +73,14 @@ fun QrScannerDialog(
     }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val providerRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val delivered = remember { AtomicBoolean(false) }
+
     DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
+        onDispose {
+            runCatching { providerRef.getAndSet(null)?.unbindAll() }
+            runCatching { analysisExecutor.shutdownNow() }
+        }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -78,6 +90,10 @@ fun QrScannerDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("Scan Parent Pairing QR (KC1:)", style = MaterialTheme.typography.titleMedium)
+
+                cameraError?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
 
                 if (!hasCameraPermission) {
                     Text("Camera permission is needed to scan the pairing QR code.", style = MaterialTheme.typography.bodySmall)
@@ -93,32 +109,52 @@ fun QrScannerDialog(
                             val previewView = PreviewView(ctx)
                             val future = ProcessCameraProvider.getInstance(ctx)
                             future.addListener({
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.surfaceProvider = previewView.surfaceProvider
-                                }
-                                val reader = MultiFormatReader()
-                                val analysis = ImageAnalysis.Builder()
-                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .build()
-                                    .also { ia ->
-                                        ia.setAnalyzer(analysisExecutor) { proxy ->
-                                            decodeQrFromYuv(proxy, reader)?.let { text ->
-                                                if (text.startsWith(QrPairingCodec.PREFIX)) {
-                                                    previewView.post { onScanned(text) }
+                                runCatching {
+                                    val provider = future.get()
+                                    providerRef.set(provider)
+                                    val preview = Preview.Builder().build().also {
+                                        it.surfaceProvider = previewView.surfaceProvider
+                                    }
+                                    val reader = MultiFormatReader().apply {
+                                        setHints(
+                                            mapOf(
+                                                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                                DecodeHintType.TRY_HARDER to true,
+                                            ),
+                                        )
+                                    }
+                                    val analysis = ImageAnalysis.Builder()
+                                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                        .build()
+                                        .also { ia ->
+                                            ia.setAnalyzer(analysisExecutor) { proxy ->
+                                                try {
+                                                    if (!delivered.get()) {
+                                                        val text = decodeQrFromYuv(proxy, reader)
+                                                        if (text != null &&
+                                                            text.startsWith(QrPairingCodec.PREFIX) &&
+                                                            delivered.compareAndSet(false, true)
+                                                        ) {
+                                                            previewView.post {
+                                                                runCatching { provider.unbindAll() }
+                                                                onScanned(text)
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    proxy.close()
                                                 }
                                             }
-                                            proxy.close()
                                         }
-                                    }
-                                runCatching {
                                     provider.unbindAll()
-                                    provider.bindToLifecycle(
-                                        lifecycleOwner,
-                                        CameraSelector.DEFAULT_BACK_CAMERA,
-                                        preview,
-                                        analysis,
-                                    )
+                                    val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                                        CameraSelector.DEFAULT_BACK_CAMERA
+                                    } else {
+                                        CameraSelector.DEFAULT_FRONT_CAMERA
+                                    }
+                                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                                }.onFailure { err ->
+                                    cameraError = "Camera error: ${err.message ?: err.javaClass.simpleName}"
                                 }
                             }, ContextCompat.getMainExecutor(ctx))
                             previewView
@@ -134,21 +170,48 @@ fun QrScannerDialog(
     }
 }
 
+/**
+ * Copies Y-plane tightly row-by-row (width * height) so PlanarYUVLuminanceSource never throws
+ * IllegalArgumentException when camera plane.rowStride > image.width on the final row.
+ */
 private fun decodeQrFromYuv(image: ImageProxy, reader: MultiFormatReader): String? {
-    val plane = image.planes.firstOrNull() ?: return null
-    val buffer = plane.buffer
-    val data = ByteArray(buffer.remaining())
-    buffer.get(data)
-    val source = PlanarYUVLuminanceSource(
-        data,
-        plane.rowStride,
-        image.height,
-        0,
-        0,
-        image.width,
-        image.height,
-        false,
-    )
-    val bitmap = BinaryBitmap(HybridBinarizer(source))
-    return runCatching { reader.decodeWithState(bitmap).text }.getOrNull().also { reader.reset() }
+    return runCatching {
+        val plane = image.planes.firstOrNull() ?: return@runCatching null
+        val width = image.width
+        val height = image.height
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val buffer = plane.buffer
+        buffer.rewind()
+
+        val packed = ByteArray(width * height)
+        if (pixelStride == 1 && rowStride == width && buffer.remaining() >= packed.size) {
+            buffer.get(packed)
+        } else {
+            val rowBuf = ByteArray(rowStride)
+            for (y in 0 until height) {
+                val bytesToRead = minOf(rowStride, buffer.remaining())
+                if (bytesToRead <= 0) break
+                buffer.get(rowBuf, 0, bytesToRead)
+                if (pixelStride == 1) {
+                    System.arraycopy(rowBuf, 0, packed, y * width, minOf(width, bytesToRead))
+                } else {
+                    var outIdx = y * width
+                    var x = 0
+                    while (x < width && x * pixelStride < bytesToRead) {
+                        packed[outIdx++] = rowBuf[x * pixelStride]
+                        x++
+                    }
+                }
+            }
+        }
+
+        val source = PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
+        try {
+            reader.decodeWithState(bitmap).text
+        } finally {
+            reader.reset()
+        }
+    }.getOrNull()
 }

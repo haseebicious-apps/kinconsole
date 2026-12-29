@@ -15,21 +15,21 @@ import android.view.Display
 import android.view.Surface
 import androidx.annotation.Keep
 import io.github.haseebicious.kinconsole.agent.IScreenCaptureService
+import io.github.haseebicious.kinconsole.protocol.DisplayScaleMath
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * Shizuku UserService running in uid 2000 (shell) for silent, zero-prompt screen mirroring
- * on Android 11–16 (HyperOS / AOSP) using DisplayManager / VirtualDisplayConfig APIs.
+ * on Android 11–16 (HyperOS / AOSP) using DisplayManagerGlobal / VirtualDisplayConfig APIs.
  *
  * CRITICAL Android 15-16 constraints enforced here:
  *  - NEVER calls removed SurfaceControl.createDisplay().
  *  - NEVER passes VIRTUAL_DISPLAY_FLAG_TRUSTED (throws SecurityException for uid 2000).
- *  - Mirrors Display.DEFAULT_DISPLAY using standard auto-mirroring / public presentation flags.
+ *  - Passes packageName = "com.android.shell" via DisplayManagerGlobal/IDisplayManager so
+ *    AppOpsManager uid-2000 package verification succeeds cleanly on HyperOS & Android 15-16.
  */
 @Keep
 class ScreenCaptureUserService : IScreenCaptureService.Stub {
@@ -40,8 +40,7 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
 
     @Volatile private var activeVirtualDisplay: VirtualDisplay? = null
     @Volatile private var mirrorSurface: Surface? = null
-    @Volatile private var targetMaxW: Int = 1280
-    @Volatile private var targetMaxH: Int = 720
+    @Volatile private var targetShortEdge: Int = 720
     @Volatile private var targetDpi: Int = 240
     @Volatile private var lastRotation: Int = -1
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -81,21 +80,23 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
         }
         stopMirror()
         mirrorSurface = surface
-        targetMaxW = maxWidth.coerceIn(320, 1920)
-        targetMaxH = maxHeight.coerceIn(320, 1920)
+        targetShortEdge = minOf(maxWidth, maxHeight).coerceIn(360, 1080)
         targetDpi = dpi.coerceIn(120, 480)
 
         val dm = resolveDisplayManager()
             ?: throw IllegalStateException("DisplayManager unavailable in shell UserService")
 
-        val (w, h, displayDpi, rotation) = computeScaledDisplaySize(dm, targetMaxW, targetMaxH)
-        lastRotation = rotation
+        val exactW = (maxWidth.coerceIn(320, 1920) / 16) * 16
+        val exactH = (maxHeight.coerceIn(320, 1920) / 16) * 16
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+        lastRotation = display?.rotation ?: 0
+
         activeVirtualDisplay = createMirrorVirtualDisplay(
             dm = dm,
             name = "kinconsole-mirror",
-            width = w,
-            height = h,
-            dpi = displayDpi,
+            width = exactW,
+            height = exactH,
+            dpi = targetDpi,
             surface = surface,
         )
         registerRotationWatcher(dm)
@@ -114,7 +115,7 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
                 val rot = display.rotation
                 if (rot != lastRotation) {
                     lastRotation = rot
-                    val (w, h, dpi, _) = computeScaledDisplaySize(dm, targetMaxW, targetMaxH)
+                    val (w, h, dpi, _) = computeScaledDisplaySize(dm, targetShortEdge)
                     runCatching {
                         activeVirtualDisplay?.resize(w, h, dpi)
                     }.onFailure {
@@ -141,8 +142,8 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
 
     override fun captureSingleFrame(maxWidth: Int, quality: Int): ByteArray {
         val dm = resolveDisplayManager() ?: return ByteArray(0)
-        val clampedW = maxWidth.coerceIn(320, 1280)
-        val (w, h, dpi, _) = computeScaledDisplaySize(dm, clampedW, clampedW)
+        val clampedShort = maxWidth.coerceIn(360, 1080)
+        val (w, h, dpi, _) = computeScaledDisplaySize(dm, clampedShort)
 
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         val latch = CountDownLatch(1)
@@ -224,8 +225,12 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
     }
 
     /**
-     * Mirrors Display.DEFAULT_DISPLAY using Android 14–16 DisplayManager / VirtualDisplayConfig.Builder
-     * (following modern scrcpy 3.x pattern without removed SurfaceControl.createDisplay or forbidden TRUSTED flag).
+     * Mirrors Display.DEFAULT_DISPLAY using Android 14–16 scrcpy 3.x pattern:
+     *   1. Try DisplayManagerGlobal with shell Context ("com.android.shell") + VirtualDisplayConfig.Builder
+     *      (avoids AppOps uid-2000 package mismatch SecurityException on Android 15–16 / HyperOS).
+     *   2. Fall back to DisplayManager.createVirtualDisplay(VirtualDisplayConfig, ...).
+     *   3. Fall back to Android 11–13 DisplayManager.createVirtualDisplay(name, w, h, dpi, surface, flags).
+     * Explicitly NEVER uses removed SurfaceControl.createDisplay or VIRTUAL_DISPLAY_FLAG_TRUSTED.
      */
     private fun createMirrorVirtualDisplay(
         dm: DisplayManager,
@@ -235,49 +240,84 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
         dpi: Int,
         surface: Surface,
     ): VirtualDisplay {
-        // Safe flags under uid 2000 (explicitly NO VIRTUAL_DISPLAY_FLAG_TRUSTED)
         val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
 
-        // Android 14+ (API 34+) VirtualDisplayConfig.Builder with setDisplayIdToMirror(0)
         if (Build.VERSION.SDK_INT >= 34) {
-            val viaConfig = runCatching {
-                val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
-                val ctor = builderClass.getConstructor(
-                    String::class.java,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                )
-                val builder = ctor.newInstance(name, width, height, dpi)
-                builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
-                builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
-                runCatching {
-                    builderClass.getMethod("setDisplayIdToMirror", Int::class.javaPrimitiveType)
-                        .invoke(builder, Display.DEFAULT_DISPLAY)
-                }
-                val config = builderClass.getMethod("build").invoke(builder)
-                val configClass = Class.forName("android.hardware.display.VirtualDisplayConfig")
-                val createMethod = DisplayManager::class.java.getMethod(
-                    "createVirtualDisplay",
-                    configClass,
-                    Handler::class.java,
-                    VirtualDisplay.Callback::class.java,
-                )
-                createMethod.invoke(dm, config, workerHandler, null) as VirtualDisplay
-            }.getOrNull()
-            if (viaConfig != null) return viaConfig
+            val config = buildVirtualDisplayConfig(name, width, height, dpi, surface, flags)
+            if (config != null) {
+                // Path 1: DisplayManagerGlobal with com.android.shell package attribution (scrcpy 3.x pattern)
+                createViaShellContext(config)?.let { return it }
+
+                // Path 2: DisplayManager.createVirtualDisplay(VirtualDisplayConfig, Handler, Callback)
+                val viaDm = runCatching {
+                    val configClass = Class.forName("android.hardware.display.VirtualDisplayConfig")
+                    val createMethod = DisplayManager::class.java.getMethod(
+                        "createVirtualDisplay",
+                        configClass,
+                        Handler::class.java,
+                        VirtualDisplay.Callback::class.java,
+                    )
+                    createMethod.invoke(dm, config, workerHandler, null) as VirtualDisplay
+                }.onFailure {
+                    Log.w(TAG, "DisplayManager(VirtualDisplayConfig) fallback error: ${it.message}")
+                }.getOrNull()
+                if (viaDm != null) return viaDm
+            }
         }
 
-        // Fallback for Android 11–13 (API 30–33) standard DisplayManager.createVirtualDisplay
+        // Path 3: Android 11–13 standard DisplayManager API
         return dm.createVirtualDisplay(name, width, height, dpi, surface, flags)
             ?: throw IllegalStateException("DisplayManager.createVirtualDisplay returned null")
     }
 
+    private fun buildVirtualDisplayConfig(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface,
+        flags: Int,
+    ): Any? = runCatching {
+        val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+        val ctor = builderClass.getConstructor(
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        )
+        val builder = ctor.newInstance(name, width, height, dpi)
+        builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+        builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+        runCatching {
+            builderClass.getMethod("setDisplayIdToMirror", Int::class.javaPrimitiveType)
+                .invoke(builder, Display.DEFAULT_DISPLAY)
+        }
+        builderClass.getMethod("build").invoke(builder)
+    }.getOrNull()
+
+    private fun createViaShellContext(virtualDisplayConfig: Any): VirtualDisplay? = runCatching {
+        val baseCtx = appContext ?: return@runCatching null
+        val shellCtx = runCatching {
+            baseCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
+        }.getOrElse { baseCtx }
+        val shellDm = shellCtx.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val configClass = Class.forName("android.hardware.display.VirtualDisplayConfig")
+        val createMethod = DisplayManager::class.java.getMethod(
+            "createVirtualDisplay",
+            configClass,
+            Handler::class.java,
+            VirtualDisplay.Callback::class.java,
+        )
+        createMethod.invoke(shellDm, virtualDisplayConfig, workerHandler, null) as VirtualDisplay
+    }.onFailure {
+        Log.w(TAG, "Shell-context VirtualDisplayConfig path fell back: ${it.message}")
+    }.getOrNull()
+
     private data class DisplayGeom(val width: Int, val height: Int, val dpi: Int, val rotation: Int)
 
-    private fun computeScaledDisplaySize(dm: DisplayManager, maxW: Int, maxH: Int): DisplayGeom {
+    private fun computeScaledDisplaySize(dm: DisplayManager, maxShortEdge: Int): DisplayGeom {
         val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -286,11 +326,8 @@ class ScreenCaptureUserService : IScreenCaptureService.Stub {
         val rawH = if (metrics.heightPixels > 0) metrics.heightPixels else 720
         val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else targetDpi
 
-        val scale = min(1f, min(maxW.toFloat() / rawW.toFloat(), maxH.toFloat() / rawH.toFloat()))
-        // Align to multiples of 16 for hardware H.265/H.264 MediaCodec compatibility
-        val scaledW = ((rawW * scale).roundToInt() / 16).coerceAtLeast(20) * 16
-        val scaledH = ((rawH * scale).roundToInt() / 16).coerceAtLeast(20) * 16
-        return DisplayGeom(scaledW, scaledH, dpi, display?.rotation ?: 0)
+        val aligned = DisplayScaleMath.computeAlignedSize(rawW, rawH, maxShortEdge)
+        return DisplayGeom(aligned.width, aligned.height, dpi, display?.rotation ?: 0)
     }
 
     private fun compressWebpUnderLimit(bmp: Bitmap, initialQuality: Int, maxBytes: Int): ByteArray {

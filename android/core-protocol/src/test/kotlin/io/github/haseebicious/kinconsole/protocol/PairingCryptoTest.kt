@@ -55,6 +55,14 @@ class PairingCryptoTest {
         assertThrowsIllegalArg { QrPairingCodec.decode("KC1:not_valid_deflate_payload_12345") }
         // Reject truncated stream
         assertThrowsIllegalArg { QrPairingCodec.decode(encoded.dropLast(8)) }
+
+        // Local-only QR pairing (empty cloud brokerWss + RFC 1918 local_host) succeeds
+        val localOnly = payload.copy(brokerWss = "", localHost = "192.168.1.42")
+        assertEquals(localOnly, QrPairingCodec.decode(QrPairingCodec.encode(localOnly)))
+
+        // Reject public IP in local_host
+        val badLocal = payload.copy(brokerWss = "", localHost = "8.8.8.8")
+        assertThrowsIllegalArg { QrPairingCodec.decode(QrPairingCodec.encode(badLocal)) }
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

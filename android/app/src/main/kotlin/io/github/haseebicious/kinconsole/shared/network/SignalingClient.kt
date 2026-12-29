@@ -54,6 +54,23 @@ data class EnrollmentIssueDto(
     @SerialName("expires_at") val expiresAt: Long,
 )
 
+@Serializable
+data class CloudDeviceDto(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String = "",
+    val role: String = "",
+    @SerialName("pubkey_b64") val pubkeyB64: String = "",
+    val online: Boolean = false,
+    @SerialName("last_seen_at") val lastSeenAt: Long = 0L,
+    @SerialName("last_telemetry") val lastTelemetry: io.github.haseebicious.kinconsole.protocol.TelemetryPayload? = null,
+)
+
+@Serializable
+data class CloudDevicesResponseDto(
+    @SerialName("household_id") val householdId: String = "",
+    val devices: List<CloudDeviceDto> = emptyList(),
+)
+
 class SignalingClient(
     private val identity: DeviceIdentityKeyPair,
     private val role: String,
@@ -68,6 +85,7 @@ class SignalingClient(
     private var webSocket: WebSocket? = null
     private var activeClient: OkHttpClient? = null
     private val authenticated = AtomicBoolean(false)
+    private val manuallyClosed = AtomicBoolean(false)
     @Volatile var currentMode: ConnectionMode = ConnectionMode.DISCONNECTED
         private set
 
@@ -99,6 +117,7 @@ class SignalingClient(
     }
 
     private fun openSocket(client: OkHttpClient, url: String, mode: ConnectionMode) {
+        manuallyClosed.set(false)
         activeClient = client
         authenticated.set(false)
         val req = Request.Builder().url(url).build()
@@ -106,22 +125,26 @@ class SignalingClient(
             req,
             object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (manuallyClosed.get()) return
                     handleIncomingText(webSocket, text, mode)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (manuallyClosed.get()) return
                     authenticated.set(false)
                     currentMode = ConnectionMode.DISCONNECTED
                     onDisconnected("Closing ($code): $reason")
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (manuallyClosed.get()) return
                     authenticated.set(false)
                     currentMode = ConnectionMode.DISCONNECTED
                     onDisconnected("Closed ($code): $reason")
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (manuallyClosed.get()) return
                     authenticated.set(false)
                     currentMode = ConnectionMode.DISCONNECTED
                     onDisconnected(t.message ?: t.javaClass.simpleName)
@@ -191,6 +214,7 @@ class SignalingClient(
     fun isConnected(): Boolean = authenticated.get()
 
     fun disconnect() {
+        manuallyClosed.set(true)
         authenticated.set(false)
         currentMode = ConnectionMode.DISCONNECTED
         webSocket?.close(1000, "disconnect")
@@ -235,6 +259,30 @@ class SignalingClient(
         }.getOrNull()
     }
 
+    suspend fun fetchDevices(wssUrl: String): List<CloudDeviceDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = wssToHttpsBase(wssUrl)
+            val path = "/api/v1/devices"
+            val req = signedRestRequest("GET", base, path, null)
+            val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val body = resp.body?.string() ?: return@use emptyList()
+                ProtocolJson.decodeFromString<CloudDevicesResponseDto>(body).devices
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun revokeDeviceOnBroker(wssUrl: String, deviceId: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = wssToHttpsBase(wssUrl)
+            val path = "/api/v1/devices/$deviceId"
+            val req = signedRestRequest("DELETE", base, path, null)
+            val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
     private fun signedRestRequest(method: String, httpsBase: String, path: String, jsonBody: String?): Request {
         val ts = System.currentTimeMillis()
         val nonce = "$method:$path".toByteArray(Charsets.UTF_8)
@@ -244,10 +292,10 @@ class SignalingClient(
             .header("X-KC-Device-Id", identity.deviceId)
             .header("X-KC-Timestamp", ts.toString())
             .header("X-KC-Signature", sig)
-        if (method == "POST") {
-            builder.post((jsonBody ?: "{}").toRequestBody())
-        } else {
-            builder.get()
+        when (method) {
+            "POST" -> builder.post((jsonBody ?: "{}").toRequestBody())
+            "DELETE" -> builder.delete()
+            else -> builder.get()
         }
         return builder.build()
     }

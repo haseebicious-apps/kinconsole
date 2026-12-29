@@ -16,6 +16,20 @@
 -keepclasseswithmembers class io.github.haseebicious.kinconsole.protocol.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class io.github.haseebicious.kinconsole.shared.network.**$$serializer { *; }
+-keepclassmembers class io.github.haseebicious.kinconsole.shared.network.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.haseebicious.kinconsole.shared.network.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class io.github.haseebicious.kinconsole.shared.storage.**$$serializer { *; }
+-keepclassmembers class io.github.haseebicious.kinconsole.shared.storage.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.haseebicious.kinconsole.shared.storage.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
 # WebRTC JNI callbacks and native classes
 -keep class org.webrtc.** { *; }

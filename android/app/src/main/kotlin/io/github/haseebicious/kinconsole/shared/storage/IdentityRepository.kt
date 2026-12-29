@@ -10,14 +10,24 @@ import androidx.datastore.preferences.preferencesDataStore
 import io.github.haseebicious.kinconsole.protocol.DeviceIdentityKeyPair
 import io.github.haseebicious.kinconsole.protocol.PairingCrypto
 import io.github.haseebicious.kinconsole.protocol.PairingQrPayload
+import io.github.haseebicious.kinconsole.protocol.ProtocolJson
 import io.github.haseebicious.kinconsole.shared.crypto.KeystoreVault
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import java.security.MessageDigest
 import java.util.Base64
 
 private val Context.kinDataStore by preferencesDataStore(name = "kinconsole_prefs")
+
+@Serializable
+data class PairedDeviceRecord(
+    val deviceId: String,
+    val deviceName: String,
+    val pubkeyB64: String,
+)
 
 data class PairingConfig(
     val brokerWss: String = "",
@@ -26,13 +36,17 @@ data class PairingConfig(
     val parentPubkey: String = "",
     val hotspotCertSha256: String = "",
     val hotspotPort: Int = 8443,
+    val localDirectHost: String = "",
     val enrolled: Boolean = false,
     val pendingEnrollmentToken: String = "",
     val launcherHidden: Boolean = false,
     val parentPinHash: String = "",
 ) {
+    val hasRealCloudBroker: Boolean
+        get() = brokerWss.startsWith("wss://") && !brokerWss.contains("example.com", ignoreCase = true)
+
     val isConfigured: Boolean
-        get() = householdId.isNotBlank() && (brokerWss.startsWith("wss://") || hotspotCertSha256.length == 64)
+        get() = householdId.isNotBlank() && (hasRealCloudBroker || hotspotCertSha256.length == 64)
 }
 
 class IdentityRepository(private val context: Context) {
@@ -48,10 +62,21 @@ class IdentityRepository(private val context: Context) {
         val DEVICE_NAME = stringPreferencesKey("device_name")
         val PARENT_PUBKEY = stringPreferencesKey("parent_pubkey")
         val HOTSPOT_PORT = intPreferencesKey("hotspot_port")
+        val LOCAL_DIRECT_HOST = stringPreferencesKey("local_direct_host")
         val ENROLLED = booleanPreferencesKey("enrolled")
         val PENDING_ENROLL_TOKEN = stringPreferencesKey("pending_enroll_token")
         val LAUNCHER_HIDDEN = booleanPreferencesKey("launcher_hidden")
         val PARENT_PIN_HASH = stringPreferencesKey("parent_pin_hash")
+        val PAIRED_DEVICES_JSON = stringPreferencesKey("paired_devices_json")
+    }
+
+    val pairedDevicesFlow: Flow<List<PairedDeviceRecord>> = context.kinDataStore.data.map { p ->
+        val raw = p[Keys.PAIRED_DEVICES_JSON].orEmpty()
+        if (raw.isBlank()) {
+            emptyList()
+        } else {
+            runCatching { ProtocolJson.decodeFromString<List<PairedDeviceRecord>>(raw) }.getOrDefault(emptyList())
+        }
     }
 
     val configFlow: Flow<PairingConfig> = context.kinDataStore.data.map { p ->
@@ -62,6 +87,7 @@ class IdentityRepository(private val context: Context) {
             parentPubkey = p[Keys.PARENT_PUBKEY] ?: "",
             hotspotCertSha256 = p[Keys.HOTSPOT_SHA256] ?: "",
             hotspotPort = p[Keys.HOTSPOT_PORT] ?: 8443,
+            localDirectHost = p[Keys.LOCAL_DIRECT_HOST] ?: "",
             enrolled = p[Keys.ENROLLED] ?: false,
             pendingEnrollmentToken = p[Keys.PENDING_ENROLL_TOKEN] ?: "",
             launcherHidden = p[Keys.LAUNCHER_HIDDEN] ?: false,
@@ -123,6 +149,7 @@ class IdentityRepository(private val context: Context) {
             it[Keys.PARENT_PUBKEY] = qr.parentPubkey
             it[Keys.HOTSPOT_SHA256] = qr.hotspotCertSha256
             it[Keys.HOTSPOT_PORT] = qr.hotspotPort
+            it[Keys.LOCAL_DIRECT_HOST] = qr.localHost.orEmpty()
             it[Keys.PENDING_ENROLL_TOKEN] = qr.enrollmentToken
             it[Keys.ENROLLED] = false
             if (!deviceName.isNullOrBlank()) {
@@ -163,6 +190,44 @@ class IdentityRepository(private val context: Context) {
         val saved = context.kinDataStore.data.first()[Keys.PARENT_PIN_HASH].orEmpty()
         if (saved.isBlank()) return false
         return MessageDigest.isEqual(saved.toByteArray(), hashPin(pin).toByteArray())
+    }
+
+    suspend fun loadPairedDevices(): List<PairedDeviceRecord> = pairedDevicesFlow.first()
+
+    suspend fun upsertPairedDevice(record: PairedDeviceRecord) {
+        context.kinDataStore.edit { prefs ->
+            val current = prefs[Keys.PAIRED_DEVICES_JSON]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { ProtocolJson.decodeFromString<List<PairedDeviceRecord>>(it) }.getOrNull()
+            }.orEmpty().associateBy { it.deviceId }.toMutableMap()
+            val prev = current[record.deviceId]
+            current[record.deviceId] = record.copy(
+                pubkeyB64 = record.pubkeyB64.ifBlank { prev?.pubkeyB64.orEmpty() },
+                deviceName = record.deviceName.ifBlank { prev?.deviceName ?: "Tablet ${record.deviceId.take(6)}" },
+            )
+            prefs[Keys.PAIRED_DEVICES_JSON] = ProtocolJson.encodeToString(current.values.toList())
+        }
+    }
+
+    suspend fun renamePairedDevice(deviceId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isBlank()) return
+        context.kinDataStore.edit { prefs ->
+            val current = prefs[Keys.PAIRED_DEVICES_JSON]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { ProtocolJson.decodeFromString<List<PairedDeviceRecord>>(it) }.getOrNull()
+            }.orEmpty().map {
+                if (it.deviceId == deviceId) it.copy(deviceName = clean) else it
+            }
+            prefs[Keys.PAIRED_DEVICES_JSON] = ProtocolJson.encodeToString(current)
+        }
+    }
+
+    suspend fun removePairedDevice(deviceId: String) {
+        context.kinDataStore.edit { prefs ->
+            val current = prefs[Keys.PAIRED_DEVICES_JSON]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { ProtocolJson.decodeFromString<List<PairedDeviceRecord>>(it) }.getOrNull()
+            }.orEmpty().filterNot { it.deviceId == deviceId }
+            prefs[Keys.PAIRED_DEVICES_JSON] = ProtocolJson.encodeToString(current)
+        }
     }
 
     private fun hashPin(pin: String): String {

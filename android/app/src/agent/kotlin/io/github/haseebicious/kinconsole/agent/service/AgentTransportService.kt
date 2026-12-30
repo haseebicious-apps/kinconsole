@@ -15,6 +15,8 @@ import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
@@ -78,6 +80,9 @@ class AgentTransportService : Service() {
     private lateinit var overlayManager: AlertOverlayManager
     private lateinit var webrtcStreamer: AgentWebRtcStreamer
     private lateinit var connectivityManager: ConnectivityManager
+    private var nsdManager: NsdManager? = null
+    private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile private var discoveredDirectHost: String? = null
 
     private var identity: DeviceIdentityKeyPair? = null
     private var config: PairingConfig = PairingConfig()
@@ -113,6 +118,7 @@ class AgentTransportService : Service() {
         repo = IdentityRepository(this)
         policyController = TrackAFamilyLinkPolicyController(this)
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
 
         captureController = ShizukuCaptureController(this) {
             emitTamperAlert(
@@ -181,6 +187,7 @@ class AgentTransportService : Service() {
             config = repo.configFlow.first()
             startTelemetryLoop()
             if (config.isConfigured) {
+                startLanDiscovery()
                 connectNext()
             } else {
                 updateNotification("Waiting for QR pairing")
@@ -195,6 +202,7 @@ class AgentTransportService : Service() {
                     config = repo.configFlow.first()
                     backoffIndex = 0
                     consecutiveCloudFailures.set(0)
+                    if (config.isConfigured) startLanDiscovery()
                     connectNext()
                 }
             }
@@ -204,6 +212,20 @@ class AgentTransportService : Service() {
                 val ts = intent.getLongExtra("ts", System.currentTimeMillis())
                 emitTamperAlert(TamperAlertPayload(reason, detail, ts))
             }
+            ACTION_TEST_OVERLAY -> {
+                overlayManager.showAlert(
+                    AlertPayload(
+                        alertId = "local-test",
+                        tier = "soft_banner",
+                        title = "KinConsole Overlay Test",
+                        body = "Floating banners and voice announcements are working!",
+                        durationSec = 10,
+                        ttsText = "KinConsole overlay test successful",
+                        requireAck = false,
+                        soundProfile = "chime",
+                    ),
+                )
+            }
         }
         return START_STICKY
     }
@@ -212,6 +234,7 @@ class AgentTransportService : Service() {
 
     override fun onDestroy() {
         activeInstance = null
+        stopLanDiscovery()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
         runCatching { unregisterReceiver(screenReceiver) }
         webrtcStreamer.stopSession()
@@ -339,18 +362,120 @@ class AgentTransportService : Service() {
     }
 
     private fun findDirectParentHost(cfg: PairingConfig): String? {
-        // Prefer hotspot default gateway when tethered directly to Parent phone,
-        // and fall back to QR-provided Parent LAN IP when both are on Home Wi-Fi.
-        val gw = findHotspotGatewayIpv4()
-        val savedLocal = cfg.localDirectHost.takeIf {
-            it.isNotBlank() && io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(it)
+        // Cycle cleanly across all distinct RFC 1918 local targets:
+        // 1. mDNS-discovered Parent LAN IP (survives Home Wi-Fi DHCP IP changes automatically!)
+        // 2. Saved QR Parent LAN IP (same-subnet Home Wi-Fi)
+        // 3. Active Wi-Fi default IPv4 gateway (Offline Phone Hotspot where Parent is .1)
+        val candidates = buildList {
+            discoveredDirectHost?.takeIf {
+                io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(it)
+            }?.let { add(it) }
+            cfg.localDirectHost.takeIf {
+                it.isNotBlank() && io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(it)
+            }?.let { add(it) }
+            findHotspotGatewayIpv4()?.let { add(it) }
+        }.distinct()
+        if (candidates.isEmpty()) return null
+        return candidates[backoffIndex % candidates.size]
+    }
+
+    private fun startLanDiscovery() {
+        val mgr = nsdManager ?: return
+        if (nsdDiscoveryListener != null) return
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {
+                Log.i(TAG, "mDNS discovery started for $regType")
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (!serviceInfo.serviceType.contains("_kinconsole")) return
+                resolveLanService(mgr, serviceInfo)
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+            override fun onDiscoveryStopped(serviceType: String) {
+                nsdDiscoveryListener = null
+            }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                Log.w(TAG, "mDNS startDiscovery failed (code=$errorCode)")
+                nsdDiscoveryListener = null
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                nsdDiscoveryListener = null
+            }
         }
-        // Alternate between savedLocal (home Wi-Fi parent IP) and gateway (hotspot IP) on retries
-        return if (savedLocal != null && (backoffIndex % 2 == 0 || gw == null)) {
-            savedLocal
+        nsdDiscoveryListener = listener
+        runCatching {
+            mgr.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.onFailure {
+            Log.w(TAG, "mDNS discoverServices error: ${it.message}")
+            nsdDiscoveryListener = null
+        }
+    }
+
+    private fun resolveLanService(mgr: NsdManager, serviceInfo: NsdServiceInfo) {
+        val onResolved: (NsdServiceInfo) -> Unit = { resolved ->
+            val cfg = config
+            val hhAttr = resolved.attributes["hh"]?.toString(Charsets.UTF_8)
+            val fpAttr = resolved.attributes["fp"]?.toString(Charsets.UTF_8)
+            val householdMatches = hhAttr.isNullOrBlank() || hhAttr == cfg.householdId
+            val fpMatches = fpAttr.isNullOrBlank() || cfg.hotspotCertSha256.startsWith(fpAttr, ignoreCase = true)
+            if (householdMatches && fpMatches) {
+                val ipv4 = extractRfc1918Ipv4(resolved)
+                if (ipv4 != null && ipv4 != discoveredDirectHost) {
+                    discoveredDirectHost = ipv4
+                    Log.i(TAG, "Discovered Parent Direct Host via mDNS: $ipv4:${resolved.port}")
+                    if (signalingClient?.isConnected() != true) {
+                        backoffIndex = 0
+                        scheduleReconnect(immediate = true)
+                    }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var callbackRef: NsdManager.ServiceInfoCallback? = null
+            val cb = object : NsdManager.ServiceInfoCallback {
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = Unit
+                override fun onServiceUpdated(info: NsdServiceInfo) {
+                    onResolved(info)
+                    callbackRef?.let { runCatching { mgr.unregisterServiceInfoCallback(it) } }
+                }
+                override fun onServiceLost() = Unit
+                override fun onServiceInfoCallbackUnregistered() = Unit
+            }
+            callbackRef = cb
+            runCatching { mgr.registerServiceInfoCallback(serviceInfo, mainExecutor, cb) }
         } else {
-            gw ?: savedLocal
+            @Suppress("DEPRECATION")
+            runCatching {
+                mgr.resolveService(
+                    serviceInfo,
+                    object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+                        override fun onServiceResolved(info: NsdServiceInfo) = onResolved(info)
+                    },
+                )
+            }
         }
+    }
+
+    private fun extractRfc1918Ipv4(info: NsdServiceInfo): String? {
+        val addrs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            info.hostAddresses
+        } else {
+            @Suppress("DEPRECATION")
+            listOfNotNull(info.host)
+        }
+        return addrs.filterIsInstance<Inet4Address>()
+            .mapNotNull { it.hostAddress }
+            .firstOrNull { io.github.haseebicious.kinconsole.protocol.PinnedTlsVerifier.isRfc1918PrivateIpv4(it) }
+    }
+
+    private fun stopLanDiscovery() {
+        val listener = nsdDiscoveryListener ?: return
+        nsdDiscoveryListener = null
+        runCatching { nsdManager?.stopServiceDiscovery(listener) }
     }
 
     private fun findHotspotGatewayIpv4(): String? {
@@ -601,11 +726,13 @@ class AgentTransportService : Service() {
 
     companion object {
         private const val TAG = "AgentTransportService"
+        private const val NSD_SERVICE_TYPE = "_kinconsole._tcp."
         private const val CHANNEL_ID = "kinconsole_agent_transport"
         private const val NOTIF_ID_FG = 101
         private const val NOTIF_ID_SETTINGS = 102
         const val ACTION_RECONNECT = "io.github.haseebicious.kinconsole.agent.RECONNECT"
         const val ACTION_TAMPER_DISPATCH = "io.github.haseebicious.kinconsole.agent.TAMPER_DISPATCH"
+        const val ACTION_TEST_OVERLAY = "io.github.haseebicious.kinconsole.agent.TEST_OVERLAY"
         private val BACKOFF_SECONDS = longArrayOf(2, 5, 15, 30, 60)
 
         @Volatile private var activeInstance: AgentTransportService? = null
@@ -615,18 +742,10 @@ class AgentTransportService : Service() {
         val connectionDetail: StateFlow<String> = _connectionDetail
 
         fun showTestOverlay(context: Context) {
-            activeInstance?.overlayManager?.showAlert(
-                AlertPayload(
-                    alertId = "local-test",
-                    tier = "soft_banner",
-                    title = "KinConsole Overlay Test",
-                    body = "Floating banners and voice announcements are working!",
-                    durationSec = 10,
-                    ttsText = "KinConsole overlay test successful",
-                    requireAck = false,
-                    soundProfile = "chime",
-                ),
-            )
+            val intent = Intent(context, AgentTransportService::class.java).apply {
+                action = ACTION_TEST_OVERLAY
+            }
+            context.startForegroundService(intent)
         }
 
         fun start(context: Context, reconnect: Boolean = false) {

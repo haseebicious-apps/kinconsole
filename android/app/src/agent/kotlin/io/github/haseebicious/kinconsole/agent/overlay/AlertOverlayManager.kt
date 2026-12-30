@@ -1,17 +1,20 @@
 package io.github.haseebicious.kinconsole.agent.overlay
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.text.InputType
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -75,7 +78,7 @@ class AlertOverlayManager(
             }
 
             val params = WindowManager.LayoutParams(
-                if (isHard) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
                 if (isHard) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 flags,
@@ -83,15 +86,23 @@ class AlertOverlayManager(
             ).apply {
                 gravity = if (isHard) Gravity.CENTER else Gravity.TOP
                 if (!isHard) {
-                    y = dp(24)
+                    y = dp(40)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
 
             runCatching {
+                root.alpha = 0f
+                root.translationY = if (isHard) 0f else -dp(20).toFloat()
                 wm.addView(root, params)
                 currentView = root
+                root.animate().alpha(1f).translationY(0f).setDuration(220L).start()
                 playSoundAndTts(alert)
                 startCountdown(alert, root)
+            }.onFailure {
+                Log.e("AlertOverlayManager", "Failed to add overlay view: ${it.message}", it)
             }
         }
     }
@@ -120,19 +131,26 @@ class AlertOverlayManager(
         }
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(14))
+            setPadding(dp(20), dp(16), dp(20), dp(14))
             background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#F2131A26"))
-                setStroke(dp(2), Color.parseColor("#4F8CFF"))
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#FA111827"))
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(14).toFloat()
         }
 
+        val eyebrow = TextView(context).apply {
+            text = "FAMILY CHECK-IN"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        }
         val title = TextView(context).apply {
             text = alert.title
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             setTypeface(null, Typeface.BOLD)
         }
         val body = TextView(context).apply {
@@ -144,30 +162,36 @@ class AlertOverlayManager(
         val timerLabel = TextView(context).apply {
             tag = TAG_TIMER_TEXT
             text = formatSeconds(alert.durationSec)
-            setTextColor(Color.parseColor("#8AB4FF"))
+            setTextColor(Color.parseColor("#93C5FD"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
         val progress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             tag = TAG_PROGRESS
             max = alert.durationSec.coerceAtLeast(1)
             progress = alert.durationSec.coerceAtLeast(1)
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
         }
         val ackBtn = Button(context).apply {
             text = "Got It"
             setTextColor(Color.WHITE)
+            setPadding(dp(20), 0, dp(20), 0)
             background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#4F8CFF"))
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#3B82F6"))
             }
             setOnClickListener { dismissInternal(sendAck = true, dismissedBy = "child_button") }
         }
 
+        card.addView(eyebrow)
         card.addView(title)
         card.addView(body)
         card.addView(timerLabel)
-        card.addView(progress)
-        card.addView(ackBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply {
-            topMargin = dp(10)
+        card.addView(progress, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+            topMargin = dp(4)
+        })
+        card.addView(ackBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)).apply {
+            topMargin = dp(12)
             gravity = Gravity.END
         })
         wrapper.addView(card)
@@ -227,6 +251,8 @@ class AlertOverlayManager(
             tag = TAG_PROGRESS
             max = alert.durationSec.coerceAtLeast(1)
             progress = alert.durationSec.coerceAtLeast(1)
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#F59E0B"))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
         }
 
         val ackButton = Button(context).apply {

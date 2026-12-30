@@ -1,6 +1,7 @@
 package io.github.haseebicious.kinconsole.parent.webrtc
 
 import android.content.Context
+import android.util.Log
 import io.github.haseebicious.kinconsole.protocol.WebRtcSignalPayload
 import io.github.haseebicious.kinconsole.shared.network.TurnCredentialsDto
 import io.github.haseebicious.kinconsole.shared.webrtc.WebRtcCore
@@ -65,10 +66,28 @@ class ParentWebRtcViewer(
     private val remoteDescReady = AtomicBoolean(false)
     private val pendingIce = ConcurrentLinkedQueue<IceCandidate>()
 
+    @Synchronized
     fun attachSink(videoSink: VideoSink?) {
-        sink?.let { old -> remoteTrack?.removeSink(old) }
+        sink?.let { old -> runCatching { remoteTrack?.removeSink(old) } }
         sink = videoSink
-        videoSink?.let { remoteTrack?.addSink(it) }
+        videoSink?.let { s ->
+            remoteTrack?.let { t ->
+                runCatching { t.addSink(s) }
+                Log.i(TAG, "Attached VideoSink to active remote track ${t.id()}")
+            }
+        }
+    }
+
+    @Synchronized
+    private fun bindRemoteTrack(track: VideoTrack) {
+        if (remoteTrack === track) return
+        sink?.let { old -> runCatching { remoteTrack?.removeSink(old) } }
+        remoteTrack = track
+        track.setEnabled(true)
+        sink?.let { s ->
+            runCatching { track.addSink(s) }
+            Log.i(TAG, "Bound remote VideoTrack ${track.id()} to active VideoSink")
+        }
     }
 
     fun startWatching(
@@ -112,11 +131,16 @@ class ParentWebRtcViewer(
 
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
                     val track = receiver?.track() as? VideoTrack ?: return
-                    remoteTrack = track
-                    sink?.let { track.addSink(it) }
+                    bindRemoteTrack(track)
+                }
+
+                override fun onTrack(transceiver: RtpTransceiver?) {
+                    val track = transceiver?.receiver?.track() as? VideoTrack ?: return
+                    bindRemoteTrack(track)
                 }
 
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    Log.i(TAG, "Parent ICE connection state: $state")
                     if (state == PeerConnection.IceConnectionState.FAILED) {
                         _stats.value = _stats.value.copy(error = "WebRTC ICE connection failed — check network or TURN server")
                     }
@@ -138,7 +162,8 @@ class ParentWebRtcViewer(
             org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
         )
-        WebRtcCore.applyCodecPreferences(factory, transceiver, preferredCodec)
+        WebRtcCore.applyCodecPreferences(factory, transceiver, preferredCodec, isReceiver = true)
+        (transceiver.receiver.track() as? VideoTrack)?.let { bindRemoteTrack(it) }
 
         pc.createOffer(
             object : SdpObserver {
@@ -190,6 +215,12 @@ class ParentWebRtcViewer(
                     object : SdpObserver {
                         override fun onCreateSuccess(p0: SessionDescription?) = Unit
                         override fun onSetSuccess() {
+                            Log.i(TAG, "Parent setRemoteDescription(ANSWER) succeeded")
+                            pc.transceivers.firstOrNull {
+                                it.mediaType == org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                            }?.receiver?.track()?.let { t ->
+                                if (t is VideoTrack) bindRemoteTrack(t)
+                            }
                             remoteDescReady.set(true)
                             while (true) {
                                 val cand = pendingIce.poll() ?: break
@@ -334,5 +365,9 @@ class ParentWebRtcViewer(
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
         peerConnection = null
+    }
+
+    companion object {
+        private const val TAG = "ParentWebRtcViewer"
     }
 }

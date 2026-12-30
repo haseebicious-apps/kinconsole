@@ -192,10 +192,12 @@ class SignalingClient(
 
             "auth_error" -> {
                 val res = ProtocolJson.decodeFromString<AuthResult>(text)
+                manuallyClosed.set(true)
                 authenticated.set(false)
                 currentMode = ConnectionMode.DISCONNECTED
                 ws.close(1008, res.code ?: "auth_error")
-                onDisconnected("Auth error (${res.code}): ${res.message}")
+                val detail = res.message?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                onDisconnected("Auth error (${res.code ?: "unknown"})$detail")
             }
 
             else -> {

@@ -2,6 +2,7 @@ package io.github.haseebicious.kinconsole.parent.ui
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,8 +18,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -458,6 +461,8 @@ private fun LiveViewerScreen(
     var volumePct by remember { mutableFloatStateOf(40f) }
     var showControls by remember { mutableStateOf(true) }
 
+    BackHandler(onBack = onClose)
+
     Column(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         Box(
             modifier = Modifier
@@ -486,24 +491,32 @@ private fun LiveViewerScreen(
                 },
             )
 
-            // HUD Pill (Codec / Res / FPS / Bitrate / ICE Route)
-            Text(
-                text = "${stats.codec} · ${stats.resolution} · ${stats.fps}fps · ${stats.bitrateKbps}kbps · ICE:${stats.iceRoute}",
-                color = Color(0xFFDBEAFE),
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelSmall,
+            // Top overlay bar padded below status bar so HUD and Close never collide with system icons
+            Row(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(12.dp)
-                    .background(Color(0xCC0B0F17), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            )
-
-            Button(
-                onClick = onClose,
-                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xCCEF4444)),
-            ) { Text("Close") }
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${stats.codec} · ${stats.resolution} · ${stats.fps}fps · ${stats.bitrateKbps}kbps · ICE:${stats.iceRoute}",
+                    color = Color(0xFFDBEAFE),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .background(Color(0xD90B0F17), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onClose,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6EF4444)),
+                ) { Text("Close") }
+            }
 
             stats.error?.let { err ->
                 Text(
@@ -519,67 +532,76 @@ private fun LiveViewerScreen(
         }
 
         if (showControls) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(device?.deviceName ?: deviceId, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    Text("Tap video for fullscreen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(540, 720, 900).forEach { h ->
-                        AssistChip(
-                            onClick = {
-                                selectedHeight = h
-                                controller.startLiveView(deviceId, maxHeight = h, maxFps = selectedFps, preferredCodec = selectedCodec)
-                            },
-                            label = { Text(if (selectedHeight == h) "✓ ${h}p" else "${h}p") },
-                        )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(device?.deviceName ?: deviceId, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        Text("Tap video for fullscreen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    listOf(10, 15, 20).forEach { fps ->
-                        AssistChip(
-                            onClick = {
-                                selectedFps = fps
-                                controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = fps, preferredCodec = selectedCodec)
-                            },
-                            label = { Text(if (selectedFps == fps) "✓ ${fps}fps" else "${fps}fps") },
-                        )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(540, 720, 900).forEach { h ->
+                            AssistChip(
+                                onClick = {
+                                    selectedHeight = h
+                                    controller.startLiveView(deviceId, maxHeight = h, maxFps = selectedFps, preferredCodec = selectedCodec)
+                                },
+                                label = { Text(if (selectedHeight == h) "✓ ${h}p" else "${h}p") },
+                            )
+                        }
+                        listOf(10, 15, 20).forEach { fps ->
+                            AssistChip(
+                                onClick = {
+                                    selectedFps = fps
+                                    controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = fps, preferredCodec = selectedCodec)
+                                },
+                                label = { Text(if (selectedFps == fps) "✓ ${fps}fps" else "${fps}fps") },
+                            )
+                        }
+                        listOf("H265", "H264").forEach { codec ->
+                            AssistChip(
+                                onClick = {
+                                    selectedCodec = codec
+                                    controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = selectedFps, preferredCodec = codec)
+                                },
+                                label = { Text(if (selectedCodec == codec) "✓ $codec" else codec) },
+                            )
+                        }
                     }
-                    listOf("H265", "H264").forEach { codec ->
-                        AssistChip(
-                            onClick = {
-                                selectedCodec = codec
-                                controller.startLiveView(deviceId, maxHeight = selectedHeight, maxFps = selectedFps, preferredCodec = codec)
-                            },
-                            label = { Text(if (selectedCodec == codec) "✓ $codec" else codec) },
-                        )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedButton(onClick = { controller.requestSnapshot(deviceId) }) { Text("Snapshot") }
+                        OutlinedButton(onClick = {
+                            controller.sendAlert(
+                                deviceId,
+                                AlertPayload(tier = "soft_banner", title = "Wrap up in 2 min", body = "2 minutes left.", durationSec = 120, ttsText = "2 minutes left"),
+                            )
+                        }) { Text("2m Banner") }
+                        OutlinedButton(onClick = {
+                            controller.sendAlert(
+                                deviceId,
+                                AlertPayload(tier = "hard_modal", title = "Pause now", body = "Please pause and check in.", durationSec = 60, ttsText = "Please pause now", soundProfile = "urgent"),
+                            )
+                        }) { Text("Hard Modal") }
+                        OutlinedButton(onClick = { controller.sendCommand(deviceId, "pause_media") }) { Text("Pause") }
+                        OutlinedButton(
+                            onClick = { controller.sendCommand(deviceId, "lock_screen") },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                        ) { Text("Lock") }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { controller.requestSnapshot(deviceId) }) { Text("Snapshot") }
-                    OutlinedButton(onClick = {
-                        controller.sendAlert(
-                            deviceId,
-                            AlertPayload(tier = "soft_banner", title = "Wrap up in 2 min", body = "2 minutes left.", durationSec = 120, ttsText = "2 minutes left"),
-                        )
-                    }) { Text("2m Banner") }
-                    OutlinedButton(onClick = {
-                        controller.sendAlert(
-                            deviceId,
-                            AlertPayload(tier = "hard_modal", title = "Pause now", body = "Please pause and check in.", durationSec = 60, ttsText = "Please pause now", soundProfile = "urgent"),
-                        )
-                    }) { Text("Hard Modal") }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Vol ${volumePct.toInt()}%", style = MaterialTheme.typography.labelSmall)
-                    Slider(value = volumePct, onValueChange = { volumePct = it }, valueRange = 0f..100f, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "set_volume", mapOf("percent" to volumePct.toInt().toString())) }) { Text("Set") }
-                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "pause_media") }) { Text("Pause") }
-                    OutlinedButton(onClick = { controller.sendCommand(deviceId, "lock_screen") }) { Text("Lock") }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Vol ${volumePct.toInt()}%", style = MaterialTheme.typography.labelSmall)
+                        Slider(value = volumePct, onValueChange = { volumePct = it }, valueRange = 0f..100f, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { controller.sendCommand(deviceId, "set_volume", mapOf("percent" to volumePct.toInt().toString())) }) { Text("Apply") }
+                    }
                 }
             }
         }
@@ -685,6 +707,7 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
     var householdId by remember(state.config.householdId) { mutableStateOf(state.config.householdId.ifBlank { "home-default" }) }
     var enrollToken by remember { mutableStateOf("") }
     var deviceName by remember(state.config.deviceName) { mutableStateOf(state.config.deviceName) }
+    var copiedNotice by remember { mutableStateOf(false) }
 
     val qrBitmap = remember(state.pairingQrString) { QrCodeBitmap.generate(state.pairingQrString, 560) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -745,11 +768,28 @@ private fun SettingsProvisioningScreen(state: ParentUiState, controller: ParentC
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { controller.regeneratePairingQr() }) { Text("Refresh IP & QR") }
-                    OutlinedButton(onClick = {
-                        clipboard.setText(AnnotatedString(state.pairingQrString))
-                    }) { Text("Copy KC1: Code") }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            copiedNotice = false
+                            controller.regeneratePairingQr()
+                        },
+                    ) { Text("Refresh QR", maxLines = 1) }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            clipboard.setText(AnnotatedString(state.pairingQrString))
+                            copiedNotice = true
+                        },
+                    ) { Text("Copy Code", maxLines = 1) }
+                }
+                if (copiedNotice) {
+                    Text(
+                        "✓ Copied pairing code to clipboard",
+                        color = Color(0xFF22C55E),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         }

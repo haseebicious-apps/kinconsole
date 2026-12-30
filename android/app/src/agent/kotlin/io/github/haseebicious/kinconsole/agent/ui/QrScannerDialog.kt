@@ -10,11 +10,15 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,7 +31,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -101,64 +108,85 @@ fun QrScannerDialog(
                         Text("Grant Camera Permission")
                     }
                 } else {
-                    AndroidView(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(280.dp),
-                        factory = { ctx ->
-                            val previewView = PreviewView(ctx)
-                            val future = ProcessCameraProvider.getInstance(ctx)
-                            future.addListener({
-                                runCatching {
-                                    val provider = future.get()
-                                    providerRef.set(provider)
-                                    val preview = Preview.Builder().build().also {
-                                        it.surfaceProvider = previewView.surfaceProvider
-                                    }
-                                    val reader = MultiFormatReader().apply {
-                                        setHints(
-                                            mapOf(
-                                                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                                                DecodeHintType.TRY_HARDER to true,
-                                            ),
-                                        )
-                                    }
-                                    val analysis = ImageAnalysis.Builder()
-                                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                        .build()
-                                        .also { ia ->
-                                            ia.setAnalyzer(analysisExecutor) { proxy ->
-                                                try {
-                                                    if (!delivered.get()) {
-                                                        val text = decodeQrFromYuv(proxy, reader)
-                                                        if (text != null &&
-                                                            text.startsWith(QrPairingCodec.PREFIX) &&
-                                                            delivered.compareAndSet(false, true)
-                                                        ) {
-                                                            previewView.post {
-                                                                runCatching { provider.unbindAll() }
-                                                                onScanned(text)
+                            .height(280.dp)
+                            .clip(RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxWidth().height(280.dp),
+                            factory = { ctx ->
+                                val previewView = PreviewView(ctx).apply {
+                                    // TextureView mode respects Compose dialog clipping & rounded corners
+                                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                                }
+                                val future = ProcessCameraProvider.getInstance(ctx)
+                                future.addListener({
+                                    runCatching {
+                                        val provider = future.get()
+                                        providerRef.set(provider)
+                                        val preview = Preview.Builder().build().also {
+                                            it.surfaceProvider = previewView.surfaceProvider
+                                        }
+                                        val reader = MultiFormatReader().apply {
+                                            setHints(
+                                                mapOf(
+                                                    DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                                    DecodeHintType.TRY_HARDER to true,
+                                                ),
+                                            )
+                                        }
+                                        val analysis = ImageAnalysis.Builder()
+                                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                            .build()
+                                            .also { ia ->
+                                                ia.setAnalyzer(analysisExecutor) { proxy ->
+                                                    try {
+                                                        if (!delivered.get()) {
+                                                            val text = decodeQrFromYuv(proxy, reader)
+                                                            if (text != null &&
+                                                                text.startsWith(QrPairingCodec.PREFIX) &&
+                                                                delivered.compareAndSet(false, true)
+                                                            ) {
+                                                                previewView.post {
+                                                                    runCatching { provider.unbindAll() }
+                                                                    onScanned(text)
+                                                                }
                                                             }
                                                         }
+                                                    } finally {
+                                                        proxy.close()
                                                     }
-                                                } finally {
-                                                    proxy.close()
                                                 }
                                             }
+                                        provider.unbindAll()
+                                        val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                                            CameraSelector.DEFAULT_BACK_CAMERA
+                                        } else {
+                                            CameraSelector.DEFAULT_FRONT_CAMERA
                                         }
-                                    provider.unbindAll()
-                                    val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
-                                        CameraSelector.DEFAULT_BACK_CAMERA
-                                    } else {
-                                        CameraSelector.DEFAULT_FRONT_CAMERA
+                                        provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                                    }.onFailure { err ->
+                                        cameraError = "Camera error: ${err.message ?: err.javaClass.simpleName}"
                                     }
-                                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
-                                }.onFailure { err ->
-                                    cameraError = "Camera error: ${err.message ?: err.javaClass.simpleName}"
-                                }
-                            }, ContextCompat.getMainExecutor(ctx))
-                            previewView
-                        },
+                                }, ContextCompat.getMainExecutor(ctx))
+                                previewView
+                            },
+                        )
+                        // Subtle QR viewfinder frame
+                        Box(
+                            modifier = Modifier
+                                .size(190.dp)
+                                .border(2.dp, Color(0xCC38BDF8), RoundedCornerShape(16.dp)),
+                        )
+                    }
+                    Text(
+                        "Point camera at the QR code on KinConsole Parent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 

@@ -60,9 +60,13 @@ object WebRtcCore {
         factory: PeerConnectionFactory,
         transceiver: RtpTransceiver,
         preferredCodec: String = "H265",
+        isReceiver: Boolean = false,
     ) {
-        val caps = factory.getRtpSenderCapabilities(org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
-            ?: return
+        val caps = if (isReceiver) {
+            factory.getRtpReceiverCapabilities(org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+        } else {
+            factory.getRtpSenderCapabilities(org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+        } ?: return
         val codecs = caps.codecs ?: return
         if (codecs.isEmpty()) return
 

@@ -15,6 +15,8 @@ import io.github.haseebicious.kinconsole.shared.crypto.KeystoreVault
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import java.security.MessageDigest
@@ -95,13 +97,13 @@ class IdentityRepository(private val context: Context) {
         )
     }
 
-    suspend fun getOrCreateIdentity(): DeviceIdentityKeyPair {
+    suspend fun getOrCreateIdentity(): DeviceIdentityKeyPair = cryptoInitMutex.withLock {
         val prefs = context.kinDataStore.data.first()
         val pub = prefs[Keys.PUB_KEY]
         val privEnc = prefs[Keys.PRIV_KEY_ENC]
         if (!pub.isNullOrBlank() && !privEnc.isNullOrBlank()) {
             val privB64 = KeystoreVault.decryptString(privEnc)
-            return PairingCrypto.fromStoredKeys(pub, privB64)
+            return@withLock PairingCrypto.fromStoredKeys(pub, privB64)
         }
         val kp = PairingCrypto.generateEd25519KeyPair()
         val encryptedPriv = KeystoreVault.encryptString(kp.privateKeyBase64)
@@ -109,16 +111,16 @@ class IdentityRepository(private val context: Context) {
             it[Keys.PUB_KEY] = kp.publicKeyBase64
             it[Keys.PRIV_KEY_ENC] = encryptedPriv
         }
-        return kp
+        kp
     }
 
     /** Parent-side 10-year self-signed ECDSA P-256 PKCS#12 keystore + SHA-256 fingerprint. */
-    suspend fun getOrCreateHotspotTlsPkcs12(householdId: String): Pair<ByteArray, String> {
+    suspend fun getOrCreateHotspotTlsPkcs12(householdId: String): Pair<ByteArray, String> = cryptoInitMutex.withLock {
         val prefs = context.kinDataStore.data.first()
         val encP12 = prefs[Keys.HOTSPOT_P12_ENC]
         val sha = prefs[Keys.HOTSPOT_SHA256]
         if (!encP12.isNullOrBlank() && !sha.isNullOrBlank()) {
-            return KeystoreVault.decrypt(encP12) to sha
+            return@withLock KeystoreVault.decrypt(encP12) to sha
         }
         val identity = PairingCrypto.generateHotspotTlsIdentity(householdId.ifBlank { "home" })
         val enc = KeystoreVault.encrypt(identity.pkcs12Bytes)
@@ -126,20 +128,20 @@ class IdentityRepository(private val context: Context) {
             it[Keys.HOTSPOT_P12_ENC] = enc
             it[Keys.HOTSPOT_SHA256] = identity.certSha256Hex
         }
-        return identity.pkcs12Bytes to identity.certSha256Hex
+        identity.pkcs12Bytes to identity.certSha256Hex
     }
 
-    suspend fun getOrCreateHotspotEnrollSecret(): ByteArray {
+    suspend fun getOrCreateHotspotEnrollSecret(): ByteArray = cryptoInitMutex.withLock {
         val prefs = context.kinDataStore.data.first()
         val enc = prefs[Keys.HOTSPOT_SECRET_ENC]
         if (!enc.isNullOrBlank()) {
-            return KeystoreVault.decrypt(enc)
+            return@withLock KeystoreVault.decrypt(enc)
         }
         val secret = PairingCrypto.randomNonce(32)
         context.kinDataStore.edit {
             it[Keys.HOTSPOT_SECRET_ENC] = KeystoreVault.encrypt(secret)
         }
-        return secret
+        secret
     }
 
     suspend fun applyQrPairing(qr: PairingQrPayload, deviceName: String? = null) {
@@ -233,5 +235,9 @@ class IdentityRepository(private val context: Context) {
     private fun hashPin(pin: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest("kc-pin:$pin".toByteArray(Charsets.UTF_8))
         return Base64.getEncoder().encodeToString(digest)
+    }
+
+    companion object {
+        private val cryptoInitMutex = Mutex()
     }
 }

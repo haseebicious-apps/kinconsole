@@ -134,6 +134,11 @@ private fun AgentSetupScreen(
     LaunchedEffect(Unit) {
         deviceId = repo.getOrCreateIdentity().deviceId
     }
+    LaunchedEffect(config.isConfigured) {
+        if (config.isConfigured && connMode == ConnectionMode.DISCONNECTED) {
+            runCatching { AgentTransportService.start(context) }
+        }
+    }
     LaunchedEffect(config.deviceName) {
         if (deviceNameInput.isBlank()) deviceNameInput = config.deviceName
     }

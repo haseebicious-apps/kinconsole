@@ -79,10 +79,15 @@ class ShizukuCaptureController(
         refreshState()
     }
 
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+        refreshState()
+    }
+
     fun startMonitoring() {
         runCatching {
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
         }
         refreshState()
     }
@@ -92,6 +97,7 @@ class ShizukuCaptureController(
         runCatching {
             Shizuku.removeBinderDeadListener(binderDeadListener)
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
         }
     }
 

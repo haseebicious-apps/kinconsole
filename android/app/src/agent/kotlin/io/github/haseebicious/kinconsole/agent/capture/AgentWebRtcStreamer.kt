@@ -23,8 +23,8 @@ import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
-import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -42,8 +42,9 @@ import java.util.concurrent.atomic.AtomicLong
  *  - Zero background encoding: starts VirtualDisplay + MediaCodec ONLY when an offer arrives.
  *  - Zero-copy GPU path: passes SurfaceTextureHelper's android.view.Surface across Shizuku AIDL
  *    with exact aspect-ratio-preserving 16-aligned dimensions synced across rotations.
- *  - Dual-Codec Option 1: H.265 preferred, H.264 fallback via RtpTransceiver.setCodecPreferences.
- *  - Buffers early ICE candidates until setRemoteDescription completes so none are dropped.
+ *  - Proper Unified Plan Answerer flow: setRemoteDescription(offer) FIRST, attach local video track
+ *    to the matched transceiver (SEND_ONLY), apply Dual-Codec H.265 -> H.264 preferences, then createAnswer().
+ *  - Signals VideoSource.capturerObserver.onCapturerStarted(true) so libwebrtc actively encodes frames.
  *  - Strict 15-second viewer heartbeat idle watchdog tears down everything automatically.
  */
 class AgentWebRtcStreamer(
@@ -94,6 +95,7 @@ class AgentWebRtcStreamer(
             }
             "stop" -> {
                 if (signal.sessionId == activeSessionId || signal.sessionId.isBlank()) {
+                    Log.i(TAG, "Received stop signal for session ${signal.sessionId}")
                     stopSession()
                 }
             }
@@ -113,6 +115,7 @@ class AgentWebRtcStreamer(
         lastHeartbeatMs.set(System.currentTimeMillis())
         remoteDescReady.set(false)
         pendingIce.clear()
+        Log.i(TAG, "Starting WebRTC session ${offer.sessionId} for peer $peerId (codec=${offer.preferredCodec}, maxH=${offer.maxHeight}, fps=${offer.maxFps})")
 
         scope.launch(Dispatchers.Default) {
             val factory = WebRtcCore.getPeerConnectionFactory(context)
@@ -139,6 +142,7 @@ class AgentWebRtcStreamer(
                     }
 
                     override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                        Log.i(TAG, "Agent ICE connection state: $state")
                         if (state == PeerConnection.IceConnectionState.FAILED ||
                             state == PeerConnection.IceConnectionState.CLOSED
                         ) {
@@ -176,7 +180,20 @@ class AgentWebRtcStreamer(
             surfaceTextureHelper = sth
             val vSource = factory.createVideoSource(true)
             videoSource = vSource
+            vSource.adaptOutputFormat(captureW, captureH, maxFps)
             sth.setTextureSize(captureW, captureH)
+
+            // CRITICAL: Signal capturer started & listen BEFORE starting VirtualDisplay so frame #1 is never missed
+            val frameCounter = AtomicLong(0L)
+            vSource.capturerObserver.onCapturerStarted(true)
+            sth.startListening { frame: VideoFrame ->
+                val count = frameCounter.incrementAndGet()
+                if (count == 1L || count % 60L == 0L) {
+                    Log.i(TAG, "Captured frame #$count (${frame.rotatedWidth}x${frame.rotatedHeight})")
+                }
+                vSource.capturerObserver.onFrameCaptured(frame)
+            }
+
             val surface = Surface(sth.surfaceTexture)
             captureSurface = surface
 
@@ -190,41 +207,44 @@ class AgentWebRtcStreamer(
 
             registerRotationSync(sth)
 
-            sth.startListening { frame: VideoFrame ->
-                vSource.capturerObserver.onFrameCaptured(frame)
+            val track = factory.createVideoTrack("kc-screen-video", vSource).apply {
+                setEnabled(true)
             }
-
-            val track = factory.createVideoTrack("kc-screen-video", vSource)
             videoTrack = track
 
-            val init = RtpTransceiver.RtpTransceiverInit(
-                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
-                listOf("kc-stream"),
-                listOf(
-                    RtpParameters.Encoding(null, true, 1.0).apply {
-                        maxBitrateBps = maxBitrateKbps * 1000
-                        maxFramerate = maxFps
-                    },
-                ),
-            )
-            val transceiver = pc.addTransceiver(track, init)
-            WebRtcCore.applyCodecPreferences(factory, transceiver, offer.preferredCodec)
-
+            // CRITICAL Unified Plan Answerer sequence:
+            // 1. Apply remote OFFER first so PeerConnection creates the matching m-line transceiver.
+            // 2. Attach our local video track + stream ID to that transceiver with SEND_ONLY + codec prefs.
+            // 3. Create & send ANSWER.
             pc.setRemoteDescription(
                 SimpleSdpObserver(
                     onSuccess = {
+                        val videoTransceiver = pc.transceivers.firstOrNull {
+                            it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                        }
+                        if (videoTransceiver != null) {
+                            videoTransceiver.sender.setTrack(track, false)
+                            videoTransceiver.sender.streams = listOf("kc-stream")
+                            videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                            WebRtcCore.applyCodecPreferences(factory, videoTransceiver, offer.preferredCodec, isReceiver = false)
+                        } else {
+                            pc.addTrack(track, listOf("kc-stream"))
+                        }
+
                         remoteDescReady.set(true)
                         while (true) {
                             val cand = pendingIce.poll() ?: break
                             pc.addIceCandidate(cand)
                         }
+
                         pc.createAnswer(
                             SimpleSdpObserver(
                                 onCreateSuccess = { answerSdp ->
                                     pc.setLocalDescription(
                                         SimpleSdpObserver(
                                             onSuccess = {
-                                                applyEncodingLimits(transceiver, maxBitrateKbps, maxFps)
+                                                videoTransceiver?.let { applyEncodingLimits(it, maxBitrateKbps, maxFps) }
+                                                Log.i(TAG, "Sending WebRTC ANSWER for session ${offer.sessionId}")
                                                 sendSignal(
                                                     peerId,
                                                     WebRtcSignalPayload(
@@ -240,6 +260,7 @@ class AgentWebRtcStreamer(
                                                 startWatchdog()
                                             },
                                             onFailure = { err ->
+                                                Log.e(TAG, "setLocalDescription failed: $err")
                                                 emitError(peerId, offer.sessionId, "setLocalDescription: $err")
                                                 stopSession()
                                             },
@@ -248,6 +269,7 @@ class AgentWebRtcStreamer(
                                     )
                                 },
                                 onFailure = { err ->
+                                    Log.e(TAG, "createAnswer failed: $err")
                                     emitError(peerId, offer.sessionId, "createAnswer: $err")
                                     stopSession()
                                 },
@@ -256,6 +278,7 @@ class AgentWebRtcStreamer(
                         )
                     },
                     onFailure = { err ->
+                        Log.e(TAG, "setRemoteDescription failed: $err")
                         emitError(peerId, offer.sessionId, "setRemoteDescription: $err")
                         stopSession()
                     },
@@ -340,6 +363,7 @@ class AgentWebRtcStreamer(
 
     @Synchronized
     fun stopSession() {
+        val hadSession = activeSessionId != null
         watchdogJob?.cancel()
         watchdogJob = null
         activeSessionId = null
@@ -355,6 +379,7 @@ class AgentWebRtcStreamer(
         }
         runCatching { captureController.stopMirror() }
         runCatching { surfaceTextureHelper?.stopListening() }
+        runCatching { videoSource?.capturerObserver?.onCapturerStopped() }
         runCatching { captureSurface?.release() }
         captureSurface = null
         runCatching { videoTrack?.dispose() }
@@ -366,6 +391,9 @@ class AgentWebRtcStreamer(
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
         peerConnection = null
+        if (hadSession) {
+            Log.i(TAG, "WebRTC session stopped and VirtualDisplay released")
+        }
     }
 
     companion object {

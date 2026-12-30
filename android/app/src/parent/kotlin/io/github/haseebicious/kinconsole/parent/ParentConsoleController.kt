@@ -168,10 +168,12 @@ class ParentConsoleController private constructor(private val context: Context) 
             if (cfg.hasRealCloudBroker && cfg.householdId.isNotBlank()) {
                 connectCloud(cfg)
             }
+            // Initialize enroll secret and local direct host BEFORE generating initial QR so token & server never race
+            repo.getOrCreateHotspotEnrollSecret()
             if (!cfg.hasRealCloudBroker || HotspotTlsServer.isAndroidHotspotInterfaceActive()) {
-                setHotspotHostEnabled(true)
+                enableHotspotHostInternal(true)
             }
-            regeneratePairingQr()
+            regeneratePairingQrInternal()
         }
     }
 
@@ -277,113 +279,117 @@ class ParentConsoleController private constructor(private val context: Context) 
     }
 
     fun setHotspotHostEnabled(enabled: Boolean) {
-        scope.launch {
-            if (!enabled) {
-                hotspotServer?.stop()
-                hotspotServer = null
-                HotspotHostService.stop(context)
-                _uiState.update { it.copy(hotspotServerRunning = false) }
-                return@launch
-            }
-            val cfg = repo.configFlow.first()
-            val hh = cfg.householdId.ifBlank { "home-default" }
-            val (p12, sha) = repo.getOrCreateHotspotTlsPkcs12(hh)
-            val secret = repo.getOrCreateHotspotEnrollSecret()
+        scope.launch { enableHotspotHostInternal(enabled) }
+    }
 
+    private suspend fun enableHotspotHostInternal(enabled: Boolean) {
+        if (!enabled) {
             hotspotServer?.stop()
-            val srv = HotspotTlsServer(
-                port = cfg.hotspotPort,
-                householdId = hh,
-                pkcs12Bytes = p12,
-                enrollSecret = secret,
-                knownPubkeysProvider = {
-                    _uiState.value.devices.mapValues { it.value.pubkeyB64 }.filterValues { it.isNotBlank() }
-                },
-                onAgentEnrolled = { devId, devName, pub ->
-                    scope.launch {
-                        repo.upsertPairedDevice(PairedDeviceRecord(devId, devName, pub))
-                    }
-                    _uiState.update { st ->
-                        val next = st.devices.toMutableMap()
-                        next[devId] = ChildDeviceState(
-                            deviceId = devId,
-                            deviceName = devName,
-                            pubkeyB64 = pub,
-                            online = true,
-                            transportPath = "hotspot_direct",
-                            lastSeenMs = System.currentTimeMillis(),
-                        )
-                        st.copy(devices = next)
-                    }
-                    appendEvent(devId, "enrollment", "Enrolled $devName via Direct Pinned-TLS Mode")
-                },
-                onAgentConnected = { devId ->
-                    _uiState.update { st ->
-                        val next = st.devices.toMutableMap()
-                        val cur = next[devId] ?: ChildDeviceState(devId, "Tablet ${devId.take(6)}")
-                        next[devId] = cur.copy(online = true, transportPath = "hotspot_direct", lastSeenMs = System.currentTimeMillis())
-                        st.copy(devices = next)
-                    }
-                },
-                onAgentDisconnected = { devId ->
-                    _uiState.update { st ->
-                        val next = st.devices.toMutableMap()
-                        next[devId]?.let { next[devId] = it.copy(online = false) }
-                        st.copy(devices = next)
-                    }
-                },
-                onEnvelopeFromAgent = { env -> handleIncomingEnvelope(env, viaHotspot = true) },
+            hotspotServer = null
+            HotspotHostService.stop(context)
+            _uiState.update { it.copy(hotspotServerRunning = false) }
+            return
+        }
+        val cfg = repo.configFlow.first()
+        val hh = cfg.householdId.ifBlank { "home-default" }
+        val (p12, sha) = repo.getOrCreateHotspotTlsPkcs12(hh)
+        val secret = repo.getOrCreateHotspotEnrollSecret()
+
+        hotspotServer?.stop()
+        val srv = HotspotTlsServer(
+            port = cfg.hotspotPort,
+            householdId = hh,
+            pkcs12Bytes = p12,
+            enrollSecret = secret,
+            knownPubkeysProvider = {
+                _uiState.value.devices.mapValues { it.value.pubkeyB64 }.filterValues { it.isNotBlank() }
+            },
+            onAgentEnrolled = { devId, devName, pub ->
+                scope.launch {
+                    repo.upsertPairedDevice(PairedDeviceRecord(devId, devName, pub))
+                }
+                _uiState.update { st ->
+                    val next = st.devices.toMutableMap()
+                    next[devId] = ChildDeviceState(
+                        deviceId = devId,
+                        deviceName = devName,
+                        pubkeyB64 = pub,
+                        online = true,
+                        transportPath = "hotspot_direct",
+                        lastSeenMs = System.currentTimeMillis(),
+                    )
+                    st.copy(devices = next)
+                }
+                appendEvent(devId, "enrollment", "Enrolled $devName via Direct Pinned-TLS Mode")
+            },
+            onAgentConnected = { devId ->
+                _uiState.update { st ->
+                    val next = st.devices.toMutableMap()
+                    val cur = next[devId] ?: ChildDeviceState(devId, "Tablet ${devId.take(6)}")
+                    next[devId] = cur.copy(online = true, transportPath = "hotspot_direct", lastSeenMs = System.currentTimeMillis())
+                    st.copy(devices = next)
+                }
+            },
+            onAgentDisconnected = { devId ->
+                _uiState.update { st ->
+                    val next = st.devices.toMutableMap()
+                    next[devId]?.let { next[devId] = it.copy(online = false) }
+                    st.copy(devices = next)
+                }
+            },
+            onEnvelopeFromAgent = { env -> handleIncomingEnvelope(env, viaHotspot = true) },
+        )
+        val started = srv.start()
+        if (started) {
+            hotspotServer = srv
+            HotspotHostService.start(context, householdId = hh, certSha256 = sha, port = cfg.hotspotPort)
+        }
+        _uiState.update {
+            it.copy(
+                hotspotServerRunning = started,
+                hotspotCertSha256 = sha,
+                localHostIp = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty(),
             )
-            val started = srv.start()
-            if (started) {
-                hotspotServer = srv
-                HotspotHostService.start(context)
-            }
-            _uiState.update {
-                it.copy(
-                    hotspotServerRunning = started,
-                    hotspotCertSha256 = sha,
-                    localHostIp = HotspotTlsServer.findLocalRfc1918Ipv4().orEmpty(),
-                )
-            }
         }
     }
 
     fun regeneratePairingQr() {
-        scope.launch {
-            val id = identity ?: repo.getOrCreateIdentity().also { identity = it }
-            val cfg = repo.configFlow.first()
-            val hh = cfg.householdId.ifBlank { "home-default" }
-            val (_, sha) = repo.getOrCreateHotspotTlsPkcs12(hh)
-            val localSecret = repo.getOrCreateHotspotEnrollSecret()
+        scope.launch { regeneratePairingQrInternal() }
+    }
 
-            val cloudToken = if (cfg.hasRealCloudBroker) {
-                cloudClient?.requestCloudEnrollmentToken(cfg.brokerWss)?.enrollmentToken
-            } else {
-                null
-            }
-            val token = cloudToken ?: PairingCrypto.createEnrollmentToken(localSecret, hh, ttlSec = 600)
-            val brokerUrl = if (cfg.hasRealCloudBroker) cfg.brokerWss else ""
-            val localIp = HotspotTlsServer.findLocalRfc1918Ipv4()
+    private suspend fun regeneratePairingQrInternal() {
+        val id = identity ?: repo.getOrCreateIdentity().also { identity = it }
+        val cfg = repo.configFlow.first()
+        val hh = cfg.householdId.ifBlank { "home-default" }
+        val (_, sha) = repo.getOrCreateHotspotTlsPkcs12(hh)
+        val localSecret = repo.getOrCreateHotspotEnrollSecret()
 
-            val qrPayload = PairingQrPayload(
-                v = ProtocolConstants.VERSION,
-                brokerWss = brokerUrl,
-                householdId = hh,
-                enrollmentToken = token,
-                parentPubkey = id.publicKeyBase64,
+        val cloudToken = if (cfg.hasRealCloudBroker) {
+            cloudClient?.requestCloudEnrollmentToken(cfg.brokerWss)?.enrollmentToken
+        } else {
+            null
+        }
+        val token = cloudToken ?: PairingCrypto.createEnrollmentToken(localSecret, hh, ttlSec = 600)
+        val brokerUrl = if (cfg.hasRealCloudBroker) cfg.brokerWss else ""
+        val localIp = HotspotTlsServer.findLocalRfc1918Ipv4()
+
+        val qrPayload = PairingQrPayload(
+            v = ProtocolConstants.VERSION,
+            brokerWss = brokerUrl,
+            householdId = hh,
+            enrollmentToken = token,
+            parentPubkey = id.publicKeyBase64,
+            hotspotCertSha256 = sha,
+            hotspotPort = cfg.hotspotPort,
+            localHost = localIp,
+        )
+        val encoded = QrPairingCodec.encode(qrPayload)
+        _uiState.update {
+            it.copy(
+                pairingQrString = encoded,
                 hotspotCertSha256 = sha,
-                hotspotPort = cfg.hotspotPort,
-                localHost = localIp,
+                localHostIp = localIp.orEmpty(),
             )
-            val encoded = QrPairingCodec.encode(qrPayload)
-            _uiState.update {
-                it.copy(
-                    pairingQrString = encoded,
-                    hotspotCertSha256 = sha,
-                    localHostIp = localIp.orEmpty(),
-                )
-            }
         }
     }
 

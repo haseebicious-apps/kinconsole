@@ -253,10 +253,18 @@ class HotspotTlsServer(
                 val candidates = mutableListOf<Pair<Int, String>>()
                 for (iface in ifaces) {
                     if (!iface.isUp || iface.isLoopback) continue
+                    val name = iface.name.lowercase()
+                    // Exclude cellular carrier CGNAT / VPN / dummy interfaces (rmnet*, ccmni*, pdp*, tun*, v4-*)
+                    if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") ||
+                        name.startsWith("tun") || name.startsWith("v4-") || name.startsWith("dummy")
+                    ) {
+                        continue
+                    }
                     val priority = when {
-                        iface.name.startsWith("ap") || iface.name.startsWith("swlan") || iface.name.startsWith("softap") -> 1
-                        iface.name.startsWith("wlan") -> 2
-                        else -> 3
+                        name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 1
+                        name.startsWith("wlan") -> 2
+                        name.startsWith("eth") || name.startsWith("rndis") -> 3
+                        else -> 4
                     }
                     for (addr in iface.inetAddresses.toList()) {
                         val host = addr.hostAddress ?: continue
